@@ -67,6 +67,17 @@ interface ToolExecutionStartEvent {
   args: unknown;
 }
 
+interface AgentSettledEvent {
+  type: 'agent_settled';
+  aborted: boolean;
+}
+
+interface SessionCompactEvent {
+  type: 'session_compact';
+  compactionEntry: { usage?: { input?: number; output?: number } };
+  reason: 'manual' | 'threshold' | 'overflow';
+}
+
 // ─── Constants ──────────────────────────────────────────────────────────────
 
 /** Minimum gap between token updates to count as a stall (ms) */
@@ -75,10 +86,18 @@ const STALL_THRESHOLD_MS = 500;
 /** Event name emitted by pi-neuralwatt-provider per turn with energy-billed cost data. */
 const NEURALWATT_ENERGY_EVENT = 'neuralwatt:turn-energy';
 
+/**
+ * Minimum fraction of exchange output tokens that must come from reliably
+ * measurable (primary-branch) turns before the aggregate TPS is shown.
+ * Below this, the "average" would describe only a minority of the
+ * exchange's output and is reported as "TPS —".
+ */
+const EXCHANGE_TPS_MIN_COVERAGE = 0.5;
+
 // ─── Data types ─────────────────────────────────────────────────────────────
 
 /** Structured telemetry persisted per turn in the session JSONL */
-interface TurnTelemetry {
+export interface TurnTelemetry {
   model: { provider: string; modelId: string };
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
   timing: {
@@ -132,6 +151,12 @@ interface TurnTiming {
   isToolCall: boolean; // tool_execution_start fired during this turn
   isPrimaryBranch: boolean; // TPS came from primary-branch (reliable) measurement
   turnStartTimestamp: number; // wall-clock ms at turn_start, for correlating session energy entries
+}
+
+/** Per-exchange (agent run) accumulator for the settled-run summary line */
+export interface ExchangeAccumulator {
+  runStartMs: number; // performance.now() at the run's first turn_start
+  turns: TurnTelemetry[];
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -301,6 +326,71 @@ function composeDisplayString(t: TurnTelemetry): string {
   if (t.rateUsdPerMTokens != null) {
     parts.push(`$${t.rateUsdPerMTokens.toFixed(2)}/M`);
   }
+  return parts.join(' · ');
+}
+
+/**
+ * Compose the per-exchange (agent run) summary line: totals since the run's
+ * first turn, shown once when the agent settles and waits for user input.
+ * Returns null when there is nothing to show (fewer than 2 turns — the
+ * single-turn case is already covered by its per-turn line).
+ *
+ * Average TPS: Σ out / Σ active-stream-window over turns with a reliable
+ * primary-branch measurement. Unmeasurable turns contribute neither tokens
+ * nor time — the only unbiased pairing (their tokens lack a trustworthy
+ * window, and fallback windows mix measurement bases). The measurable
+ * subset must still carry ≥ EXCHANGE_TPS_MIN_COVERAGE of the exchange's
+ * output tokens, or the "average" would describe only a minority of the
+ * output and is reported as "TPS —".
+ */
+export function composeExchangeString(
+  turns: TurnTelemetry[],
+  wallMs: number,
+  aborted: boolean
+): string | null {
+  if (turns.length <= 1) return null;
+
+  let input = 0;
+  let output = 0;
+  let stallMs = 0;
+  let stallCount = 0;
+  let measurableOut = 0;
+  let activeStreamMs = 0;
+
+  for (const t of turns) {
+    input += t.tokens.input;
+    output += t.tokens.output;
+    stallMs += t.timing.stallMs;
+    stallCount += t.timing.stallCount;
+    if (t.isPrimaryBranch && t.timing.streamMs !== null) {
+      measurableOut += t.tokens.output;
+      // Active generation window: streaming span minus stalls — the same
+      // quantity the per-turn primary branch divides by. The cap logic may
+      // have clamped t.tps afterwards; isPrimaryBranch is cap-invariant.
+      activeStreamMs += Math.max(t.timing.streamMs - t.timing.stallMs, 0);
+    }
+  }
+
+  const parts: string[] = [];
+  parts.push(`exchange: ${turns.length} turns`);
+  parts.push(formatDuration(wallMs / 1000));
+  parts.push(`in ${formatNumber(input)}`);
+  parts.push(`out ${formatNumber(output)}`);
+  if (stallMs > 0) {
+    parts.push(`stall ${formatDuration(stallMs / 1000)}×${stallCount}`);
+  }
+
+  // No aggregate window floor needed: the per-turn primary gate already
+  // requires a ≥200ms active window per measurable turn (MIN_GENERATION_MS).
+  const coverageOk = output > 0 && measurableOut / output >= EXCHANGE_TPS_MIN_COVERAGE;
+  if (coverageOk) {
+    const tps = Math.round((measurableOut / (activeStreamMs / 1000)) * 10) / 10;
+    parts.push(`TPS ${tps.toFixed(1)} tok/s`);
+  } else {
+    parts.push('TPS —');
+  }
+  if (aborted) parts.push('aborted');
+
   return parts.join(' · ');
 }
 
@@ -550,6 +640,14 @@ export default function tpsExtension(pi: ExtensionAPI) {
     ctx: ExtensionContext;
   } | null = null;
 
+  // Per-exchange (agent run) aggregate: totals shown once at agent_settled.
+  // Created on the first turn_start of a run, cleared on settle and on
+  // session-scope changes (new session, tree navigation).
+  let exchange: ExchangeAccumulator | null = null;
+
+  // Wall-clock anchor for the compaction stats notification.
+  let compactStartMs: number | null = null;
+
   pi.events?.on(NEURALWATT_ENERGY_EVENT, (payload: unknown) => {
     if (!payload || typeof payload !== 'object') return;
     const p = payload as Record<string, unknown>;
@@ -623,6 +721,8 @@ export default function tpsExtension(pi: ExtensionAPI) {
 
   // Restore notification on session start/resume — skip only brand-new sessions
   pi.on('session_start', (_event, ctx) => {
+    exchange = null;
+    compactStartMs = null;
     cachedEntries = ctx.sessionManager.getEntries();
     restoreTPSNotification(ctx);
   });
@@ -631,6 +731,8 @@ export default function tpsExtension(pi: ExtensionAPI) {
   pi.on('session_tree', (_event: SessionTreeEvent, ctx: ExtensionContext) => {
     pendingNeuralwattBilledCost = null;
     lastCommittedTurn = null;
+    exchange = null;
+    compactStartMs = null;
     cachedEntries = ctx.sessionManager.getEntries();
     restoreTPSNotification(ctx);
   });
@@ -641,9 +743,17 @@ export default function tpsExtension(pi: ExtensionAPI) {
   pi.on('turn_start', (_event: TurnStartEvent) => {
     pendingNeuralwattBilledCost = null;
     lastCommittedTurn = null;
+    // Hoisted: the run wall clock shares this turn_start's timestamp, so
+    // the handler's performance.now() call count is unchanged (timing
+    // tests script one mocked clock reading per call slot).
+    const turnStartMs = performance.now();
+    // First turn of a new exchange: start the run wall clock.
+    if (exchange === null) {
+      exchange = { runStartMs: turnStartMs, turns: [] };
+    }
     currentTiming = {
       turnIndex: _event.turnIndex,
-      turnStartMs: performance.now(),
+      turnStartMs,
       turnStartTimestamp: typeof _event.timestamp === 'number' ? _event.timestamp : Date.now(),
       lastUpdateMs: performance.now(),
       firstTokenMs: null,
@@ -782,6 +892,12 @@ export default function tpsExtension(pi: ExtensionAPI) {
     const telemetry = buildTelemetry(timing, turnEndMs, billedCost);
     if (!telemetry) return;
 
+    // Accumulate for the per-exchange summary shown at agent_settled.
+    // Pushed before the TPS-cap logic mutates t.tps — the aggregate gates
+    // on isPrimaryBranch (set in buildTelemetry, cap-invariant) and the
+    // raw streaming windows, not on the possibly-clamped tps value.
+    if (exchange) exchange.turns.push(telemetry);
+
     // ── Dynamic TPS cap ────────────────────────────────────────────────
     // Only non-tool-call, primary-branch (reliable) measurements set the cap.
     // Tool-call turns get clamped to the cap to prevent inflation from
@@ -829,6 +945,54 @@ export default function tpsExtension(pi: ExtensionAPI) {
 
     // Keep argument completion cache in sync with new entries
     cachedEntries.push({ type: 'custom', customType: 'tps' });
+  });
+
+  // ── Exchange aggregate ──────────────────────────────────────────────────
+
+  // One summary line per exchange: totals since the run's first turn, shown
+  // when the agent has fully settled (no retry/compaction/continuation left)
+  // and is waiting for user input. Aborted runs report their partial totals
+  // with an "aborted" marker.
+  pi.on('agent_settled', (event: AgentSettledEvent, ctx: ExtensionContext) => {
+    if (exchange === null) return;
+    const line = composeExchangeString(
+      exchange.turns,
+      performance.now() - exchange.runStartMs,
+      event.aborted
+    );
+    exchange = null;
+    if (line !== null && ctx.hasUI) {
+      ctx.ui.notify(line, 'info');
+    }
+  });
+
+  // ── Compaction stats ────────────────────────────────────────────────────
+
+  // Compaction is a direct LLM call outside the agent loop — no turn or
+  // message events fire — so it never produces turn telemetry. Time it from
+  // the before/after session events and report the usage carried on the
+  // resulting compaction entry. No TPS: a single non-streaming call has no
+  // generation window to measure.
+  pi.on('session_before_compact', () => {
+    compactStartMs = performance.now();
+  });
+
+  pi.on('session_compact', (event: SessionCompactEvent, ctx: ExtensionContext) => {
+    if (compactStartMs === null) return;
+    const wallMs = performance.now() - compactStartMs;
+    compactStartMs = null;
+
+    const parts: string[] = [`compacted: ${formatDuration(wallMs / 1000)}`];
+    const usage = event.compactionEntry.usage;
+    if (usage) {
+      if (typeof usage.input === 'number') parts.push(`in ${formatNumber(usage.input)}`);
+      if (typeof usage.output === 'number') parts.push(`out ${formatNumber(usage.output)}`);
+    }
+    parts.push(event.reason);
+
+    if (ctx.hasUI) {
+      ctx.ui.notify(parts.join(' · '), 'info');
+    }
   });
 
   // ── Export commands ─────────────────────────────────────────────────────
