@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add exchange-level summary: wall time, turn count, total tokens, stalls, and average TPS per completed agent run, shown when the agent settles and waits for user input. Aborted runs report their partial totals with an `aborted` marker.
+- Add compaction stats notification: wall time, summarization token usage, and trigger reason. Compaction bypasses the agent loop, so it previously produced no telemetry.
+
 ## 1.3.15
 
 - Pin development SDKs to Pi 1.0.0 while retaining host-owned wildcard peers.
