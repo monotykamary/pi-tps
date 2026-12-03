@@ -1,0 +1,10 @@
+# Not formatted, on purpose.
+node_modules/
+dist/
+coverage/
+
+# Design briefs are untracked here (this repo is a fork; the briefs convention is ours, not
+# upstream's), and Prettier's Markdown reflow damages them: a long inline code span gets split
+# across lines at column 0, and a paragraph can come back as a list item. Nothing consumes these
+# files programmatically, so formatting them buys nothing and costs the prose.
+briefs/
