@@ -40,9 +40,10 @@ pi install npm:@monotykamary/pi-tps
 - **Stall detection**: Detects inference pauses (GPU queuing, request queuing) and subtracts them from generation TPS — no inflated rates
 - **Burst discrimination**: Distinguishes genuine streaming from buffer-flush dispatch; shows `—` when the rate is structurally unidentifiable
 - **Multi-message turns**: Aggregates tokens and timing across tool-call chains within one turn
-- **Exchange summary**: One aggregate line per exchange — wall time, turn count, total tokens, stalls, average TPS — shown when the agent settles and waits for user input
+- **Exchange summary**: One aggregate line per exchange — wall time, turn count, total tokens, stalls, average TPS, completion clock — shown when the agent settles and waits for user input
 - **Compaction stats**: Wall time + tokens of the compaction LLM call (which bypasses turn events), tagged with its trigger reason
-- **Notification banner**: Shows a transient popup with TPS, TTFT, total time, tokens, and stalls
+- **Completion clock**: Summary lines end in local `HH:MM`, so a wall time you read later still has a reference point ("finished at 14:23", not just "20m 44s")
+- **Status line**: Each turn reports TPS, TTFT, total time, tokens, and stalls in the chat, in dim text below the turn
 - **Persisted notifications**: Restored on session resume and `/tree` navigation (structured + legacy backward compatible)
 - **Export command**: Dump telemetry as JSONL with automatic tree re-chaining for web inspectors
 - **Extensible**: Emits `tps:telemetry` events so other extensions can react to telemetry
@@ -101,12 +102,27 @@ TPS — · TTFT 0.8s · 1.3s · in 291 · out 46 · $2.59/M
 Besides the per-turn line, pi-tps emits two summary lines:
 
 ```
-exchange: 2 turns · 7.1s · in 9K · out 68 · TPS 53.4 tok/s
-compacted: 14.2s · in 51.3K · out 2.1K · threshold
+exchange: 2 turns · 7.1s · in 9K · out 68 · TPS 53.4 tok/s · finished at 14:23
+compacted: 14.2s · in 51.3K · out 2.1K · threshold · at 14:41
 ```
 
-- `exchange` — shown once per exchange (a full agent run that ends with the agent waiting for user input). Wall time spans the whole run, including tool execution between turns; `in`/`out` are summed across turns; `TPS` averages the reliable (primary-branch) turns as tokens ÷ active-stream-window and is shown only when those turns carry at least half of the exchange's output tokens (otherwise `TPS —`). Single-turn exchanges show no line — the per-turn line already covers them. Aborted runs are suffixed with `aborted`.
-- `compacted` — compaction is a direct LLM call outside the agent loop, so no per-turn line ever appears for it. This line reports the compaction's wall time and the summarization call's token usage (when reported), followed by the trigger reason (`manual`, `threshold`, or `overflow`).
+- `exchange` — shown once per exchange (a full agent run that ends with the agent waiting for user input). Wall time spans the whole run, including tool execution between turns; `in`/`out` are summed across turns; `TPS` averages the reliable (primary-branch) turns as tokens ÷ active-stream-window and is shown only when those turns carry at least half of the exchange's output tokens (otherwise `TPS —`). Single-turn exchanges show no line — the per-turn line already covers them.
+- `compacted` — compaction is a direct LLM call outside the agent loop, so no per-turn line ever appears for it. This line reports the compaction's wall time and the summarization call's token usage (when reported), followed by the trigger reason (`manual`, `threshold`, or `overflow`). It lands just below pi's own "Compacted from N tokens" notice — deliberately, see the note below.
+- **Completion clock** (`finished at HH:MM`, `aborted at HH:MM`, or `at HH:MM` on the compaction line) — local 24-hour time, minute resolution. A wall-clock duration goes stale the moment you look away: `20m 44s` tells you how long the run took, not when it ended, so returning to a terminal cannot answer "did this finish just now, or has it been idle for hours?". The verb follows the state, so an interrupted run never reads as a clean finish.
+
+### Why the compaction line is drawn one task late
+
+`ctx.ui.notify(msg, 'info')` is not a toast — pi appends it as a status line to
+the TUI's chat container. And pi emits the extension event `session_compact`
+_before_ its own internal `compaction_end`, whose handler clears that container
+and re-renders the session (adding its "Compacted from N tokens" line). So a
+notification issued synchronously from a `session_compact` handler is drawn and
+then erased inside the same task — the extension fires, the numbers are real,
+and nothing ever reaches the screen. pi-tps defers the notification one
+macrotask, which lands after the rebuild. Pinned end-to-end by
+`scripts/test-tui-compaction.mjs` (real `InteractiveMode`, headless terminal),
+because a unit test that calls the handler directly cannot see the rebuild that
+ate the line.
 
 ### $/M-tokens rate
 

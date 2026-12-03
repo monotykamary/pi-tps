@@ -2,16 +2,45 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createTestFixture, activateExtension, tick } from './helpers';
 import type { TestFixture } from './helpers';
 
-/** Emit the two compaction session events, spaced apart for a measurable wall time. */
+/**
+ * Emit the two compaction session events, spaced apart for a measurable wall
+ * time, then let the deferred notification run.
+ *
+ * The trailing tick is not slack: the extension defers its `ui.notify` one
+ * macrotask on purpose, because in the TUI pi wipes and re-renders the chat
+ * between `session_compact` and its own `compaction_end` — a synchronously
+ * appended status line is erased there (pinned end-to-end by
+ * `scripts/test-tui-compaction.mjs`). So assertions here must be made after
+ * the timer has fired.
+ */
 async function runCompaction(
   fixture: TestFixture,
-  opts: { withBefore?: boolean; usage?: { input?: number; output?: number }; reason?: string } = {}
+  opts: {
+    withBefore?: boolean;
+    usage?: { input?: number; output?: number };
+    reason?: string;
+    fail?: boolean;
+  } = {}
 ): Promise<void> {
-  const { withBefore = true, usage, reason = 'threshold' } = opts;
+  const { withBefore = true, usage, reason = 'threshold', fail = false } = opts;
   if (withBefore) {
     fixture.handlers['session_before_compact']?.({}, fixture.mockCtx);
   }
   await tick(120);
+  if (fail) {
+    fixture.handlers['session_compact_failed']?.(
+      {
+        type: 'session_compact_failed',
+        reason,
+        aborted: false,
+        willRetry: false,
+        fromExtension: false,
+      },
+      fixture.mockCtx
+    );
+    await tick(10);
+    return;
+  }
   fixture.handlers['session_compact']?.(
     {
       type: 'session_compact',
@@ -20,6 +49,7 @@ async function runCompaction(
     },
     fixture.mockCtx
   );
+  await tick(10);
 }
 
 describe('pi-tps extension — compaction stats', () => {
@@ -93,5 +123,24 @@ describe('pi-tps extension — compaction stats', () => {
     await runCompaction(fixture, { usage: { input: 1000, output: 100 }, reason: 'overflow' });
     const line = fixture.notifySpy.mock.calls[0][0] as string;
     expect(line).toContain('overflow');
+  });
+
+  it('appends the completion clock, so "compacted 20s ago" is checkable later', async () => {
+    await runCompaction(fixture, { usage: { input: 1000, output: 100 } });
+    const line = fixture.notifySpy.mock.calls[0][0] as string;
+    const now = new Date();
+    const expected = `at ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    expect(line.endsWith(expected)).toBe(true);
+  });
+
+  it('reports nothing on a failed compaction, but drops the timing anchor', async () => {
+    // pi surfaces the failure itself (a red "Compaction failed: …"), so a line
+    // from us would state the same fact twice. What must still happen is the
+    // anchor reset — otherwise the next compaction times from this dead start.
+    await runCompaction(fixture, { fail: true });
+    expect(fixture.notifySpy).not.toHaveBeenCalled();
+
+    await runCompaction(fixture, { usage: { input: 100, output: 10 } });
+    expect(fixture.notifySpy).toHaveBeenCalledOnce();
   });
 });

@@ -49,17 +49,25 @@ function makeTurn(
 
 // ─── Pure composition ───────────────────────────────────────────────────────
 
+/**
+ * Fixed completion stamp for the pure tests, built from local Date components
+ * so the rendered `finished at 14:23` holds in whatever TZ the suite runs in.
+ */
+const FINISHED_AT = new Date(2026, 11, 3, 14, 23).getTime();
+
 describe('composeExchangeString (pure)', () => {
   it('returns null for zero or one turn (single-turn exchanges are covered by the per-turn line)', () => {
-    expect(composeExchangeString([], 5000, false)).toBeNull();
-    expect(composeExchangeString([makeTurn()], 5000, false)).toBeNull();
+    expect(composeExchangeString([], 5000, false, FINISHED_AT)).toBeNull();
+    expect(composeExchangeString([makeTurn()], 5000, false, FINISHED_AT)).toBeNull();
   });
 
   it('sums turns, tokens, and computes average TPS over measurable turns', () => {
     // Two identical turns: 200 out over 200ms active stream each →
     // 400 / 0.4s = 1000 tok/s.
-    const line = composeExchangeString([makeTurn(), makeTurn()], 5000, false);
-    expect(line).toBe('exchange: 2 turns · 5.0s · in 2K · out 400 · TPS 1000.0 tok/s');
+    const line = composeExchangeString([makeTurn(), makeTurn()], 5000, false, FINISHED_AT);
+    expect(line).toBe(
+      'exchange: 2 turns · 5.0s · in 2K · out 400 · TPS 1000.0 tok/s · finished at 14:23'
+    );
   });
 
   it('excludes stalls from the active generation window', () => {
@@ -69,7 +77,8 @@ describe('composeExchangeString (pure)', () => {
     const line = composeExchangeString(
       [makeTurn({ stallMs: 100, stallCount: 1 }), makeTurn({ output: 300, streamMs: 300 })],
       5000,
-      false
+      false,
+      FINISHED_AT
     );
     expect(line).toContain('stall 0.1s×1');
     expect(line).toContain('TPS 1250.0 tok/s');
@@ -83,7 +92,8 @@ describe('composeExchangeString (pure)', () => {
         makeTurn({ output: 3000, streamMs: 1000, primary: false, tps: null }),
       ],
       5000,
-      false
+      false,
+      FINISHED_AT
     );
     expect(line).toContain('TPS —');
   });
@@ -96,7 +106,8 @@ describe('composeExchangeString (pure)', () => {
         makeTurn({ output: 1000, streamMs: 1000, primary: false, tps: null }),
       ],
       5000,
-      false
+      false,
+      FINISHED_AT
     );
     expect(line).toContain('TPS 3000.0 tok/s');
   });
@@ -105,14 +116,23 @@ describe('composeExchangeString (pure)', () => {
     const line = composeExchangeString(
       [makeTurn({ primary: false, tps: null }), makeTurn({ primary: false, tps: null })],
       5000,
-      false
+      false,
+      FINISHED_AT
     );
     expect(line).toContain('TPS —');
   });
 
-  it('appends an aborted marker', () => {
-    const line = composeExchangeString([makeTurn(), makeTurn()], 5000, true);
-    expect(line?.endsWith('aborted')).toBe(true);
+  it('appends the completion clock so a long wall time has a reference point', () => {
+    // The field exists to answer "has this been sitting here for hours, or did
+    // it just end?" — which the duration alone cannot once the reader looks away.
+    const line = composeExchangeString([makeTurn(), makeTurn()], 5000, false, FINISHED_AT);
+    expect(line?.endsWith('finished at 14:23')).toBe(true);
+  });
+
+  it('marks an aborted run by its state, so it never reads as a clean finish', () => {
+    const line = composeExchangeString([makeTurn(), makeTurn()], 5000, true, FINISHED_AT);
+    expect(line?.endsWith('aborted at 14:23')).toBe(true);
+    expect(line).not.toContain('finished at');
   });
 });
 

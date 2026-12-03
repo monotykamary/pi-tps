@@ -78,6 +78,15 @@ interface SessionCompactEvent {
   reason: 'manual' | 'threshold' | 'overflow';
 }
 
+interface SessionCompactFailedEvent {
+  type: 'session_compact_failed';
+  reason: 'manual' | 'threshold' | 'overflow';
+  errorMessage?: string;
+  aborted: boolean;
+  willRetry: boolean;
+  fromExtension: boolean;
+}
+
 // ─── Constants ──────────────────────────────────────────────────────────────
 
 /** Minimum gap between token updates to count as a stall (ms) */
@@ -308,6 +317,29 @@ export function formatDuration(totalSeconds: number): string {
 }
 
 /**
+ * Format an epoch-ms timestamp as local wall-clock time, `HH:MM` (24-hour,
+ * zero-padded).
+ *
+ * The point of this field is a *reference point for elapsed time*: a settled
+ * exchange line reads "20m 44s" long after the run ended, and without a
+ * completion clock the reader cannot tell whether the session finished a
+ * minute ago or has been sitting idle for hours. Minute granularity is the
+ * right resolution — the question is "idle for hours?", not sub-minute timing.
+ *
+ * Deliberately manual rather than `toLocaleTimeString`: the latter inherits the
+ * runtime locale and may render `2:23 PM` (or a different digit set), which
+ * makes the output non-deterministic across machines and untestable without
+ * pinning TZ. `getHours()`/`getMinutes()` are local-time accessors, so DST is
+ * handled by the platform and a test can build its input from local components
+ * and be TZ-independent.
+ * @internal Exported for testing only.
+ */
+export function formatClockTime(ms: number): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/**
  * Compose the human-readable display string from structured telemetry.
  */
 function composeDisplayString(t: TurnTelemetry): string {
@@ -342,11 +374,19 @@ function composeDisplayString(t: TurnTelemetry): string {
  * subset must still carry ≥ EXCHANGE_TPS_MIN_COVERAGE of the exchange's
  * output tokens, or the "average" would describe only a minority of the
  * output and is reported as "TPS —".
+ *
+ * `finishedAtMs` is the epoch time the run stopped (the settle moment). It is
+ * an argument rather than `Date.now()` inside, so the pure function stays
+ * deterministic and testable. The trailing field says *when*, since the wall
+ * duration alone goes stale the moment the user looks away: `finished at
+ * 14:23` / `aborted at 14:23` — the verb follows the state, so an aborted run
+ * never reads as having finished cleanly.
  */
 export function composeExchangeString(
   turns: TurnTelemetry[],
   wallMs: number,
-  aborted: boolean
+  aborted: boolean,
+  finishedAtMs: number
 ): string | null {
   if (turns.length <= 1) return null;
 
@@ -389,7 +429,11 @@ export function composeExchangeString(
   } else {
     parts.push('TPS —');
   }
-  if (aborted) parts.push('aborted');
+  parts.push(
+    aborted
+      ? `aborted at ${formatClockTime(finishedAtMs)}`
+      : `finished at ${formatClockTime(finishedAtMs)}`
+  );
 
   return parts.join(' · ');
 }
@@ -958,7 +1002,8 @@ export default function tpsExtension(pi: ExtensionAPI) {
     const line = composeExchangeString(
       exchange.turns,
       performance.now() - exchange.runStartMs,
-      event.aborted
+      event.aborted,
+      Date.now()
     );
     exchange = null;
     if (line !== null && ctx.hasUI) {
@@ -973,6 +1018,23 @@ export default function tpsExtension(pi: ExtensionAPI) {
   // the before/after session events and report the usage carried on the
   // resulting compaction entry. No TPS: a single non-streaming call has no
   // generation window to measure.
+  //
+  // Why the notify is deferred one macrotask (and why this line once looked
+  // like it never fired at all): pi emits `session_compact` *before* its own
+  // internal `compaction_end`, and the interactive-mode handler for that event
+  // wipes and re-renders the whole chat (`chatContainer.clear()` →
+  // `renderSessionEntries(...)` → its own "Compacted from N tokens" notice).
+  // A `ctx.ui.notify('info')` is `showStatus()`, i.e. a line appended to that
+  // same chat container — so a synchronous call here is erased in the same
+  // task, milliseconds after it was drawn. Events fire, tokens arrive, the
+  // line is simply eaten by the rebuild. A macrotask runs after the current
+  // task's microtask chain (the rebuild is synchronous up to its trailing
+  // await), so the line lands on the rebuilt chat. Same mechanism as
+  // `restoreTPSNotification`, which defers for the same reason.
+  //
+  // Capture `hasUI`/`ui.notify` synchronously: both are getters that call
+  // `assertActive()` and throw once the extension runtime is invalidated, and
+  // the timer can fire after a session swap or reload.
   pi.on('session_before_compact', () => {
     compactStartMs = performance.now();
   });
@@ -989,10 +1051,25 @@ export default function tpsExtension(pi: ExtensionAPI) {
       if (typeof usage.output === 'number') parts.push(`out ${formatNumber(usage.output)}`);
     }
     parts.push(event.reason);
+    parts.push(`at ${formatClockTime(Date.now())}`);
+    const line = parts.join(' · ');
 
-    if (ctx.hasUI) {
-      ctx.ui.notify(parts.join(' · '), 'info');
-    }
+    const notify = ctx.hasUI ? ctx.ui.notify : null;
+    if (notify) setTimeout(() => notify(line, 'info'), 0);
+  });
+
+  // Failed or cancelled compaction: drop the anchor, report nothing.
+  //
+  // The anchor must be cleared or a later compaction that somehow skips
+  // `session_before_compact` would time from this abandoned start. No line of
+  // our own on purpose: interactive-mode already surfaces the failure (a red
+  // `Compaction failed: …` for /compact, an error line in the chat for the
+  // automatic paths), so a second notice would state the same fact twice. The
+  // asymmetry with the success path is deliberate — success is what pi leaves
+  // unreported in a way pi-tps can improve on (wall time, summarization
+  // tokens), failure is not.
+  pi.on('session_compact_failed', (_event: SessionCompactFailedEvent) => {
+    compactStartMs = null;
   });
 
   // ── Export commands ─────────────────────────────────────────────────────
