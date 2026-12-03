@@ -21,4 +21,6 @@ handler error; the extension produced the line every time. The cause was display
 `ctx.ui.notify(msg, 'info')` is `showStatus()`, a line appended to the TUI chat container, and pi
 clears and re-renders that container between `session_compact` and its own `compaction_end`. Drawing
 and erasure happened in one task. Fixed by deferring the notification one macrotask; pinned by
-`npm run test:tui`. Full account in `briefs/exchange-stats.md` → "Notes from implementation".
+`npm run test:tui`; the full mechanism is written into that script's header comment, which is
+where it stays maintainable — a comment that has to be re-verified every release is worth more than
+prose about one.
