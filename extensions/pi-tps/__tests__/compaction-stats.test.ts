@@ -54,13 +54,22 @@ async function runCompaction(
 
 describe('pi-tps extension — compaction stats', () => {
   let fixture: TestFixture;
+  let previousClockEnv: string | undefined;
 
   beforeEach(async () => {
+    // The extension resolves its clock format from the environment at
+    // activation, so pin it here: without this the expected `at 14:23` becomes
+    // `at 2:23 PM` on an en-US machine — and this file also doubles as the
+    // end-to-end check that PI_TPS_CLOCK actually reaches the rendered line.
+    previousClockEnv = process.env.PI_TPS_CLOCK;
+    process.env.PI_TPS_CLOCK = '24';
     fixture = createTestFixture();
     await activateExtension(fixture);
   });
 
   afterEach(() => {
+    if (previousClockEnv === undefined) delete process.env.PI_TPS_CLOCK;
+    else process.env.PI_TPS_CLOCK = previousClockEnv;
     vi.restoreAllMocks();
   });
 
@@ -131,6 +140,17 @@ describe('pi-tps extension — compaction stats', () => {
     const now = new Date();
     const expected = `at ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
     expect(line.endsWith(expected)).toBe(true);
+  });
+
+  it('honors PI_TPS_CLOCK=12 for the completion clock', async () => {
+    process.env.PI_TPS_CLOCK = '12';
+    const twelve = createTestFixture();
+    await activateExtension(twelve);
+    await runCompaction(twelve, { usage: { input: 1000, output: 100 } });
+    const line = twelve.notifySpy.mock.calls[0][0] as string;
+    // No 12/24 ambiguity left: the 12-hour rendering carries a day-period
+    // marker and a non-zero-padded hour whenever the local hour is not 12.
+    expect(line).toMatch(/at \d{1,2}:\d{2} \S+$/);
   });
 
   it('reports nothing on a failed compaction, but drops the timing anchor', async () => {

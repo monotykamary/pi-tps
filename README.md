@@ -103,12 +103,21 @@ Besides the per-turn line, pi-tps emits two summary lines:
 
 ```
 exchange: 2 turns · 7.1s · in 9K · out 68 · TPS 53.4 tok/s · finished at 14:23
+exchange: 9 turns · 12m 6s · in 210K · out 11K · +compact in 88K out 2.4K · stall 3.2s×4 · TPS 47.1 tok/s · finished at 14:41
 compacted: 14.2s · in 51.3K · out 2.1K · threshold · at 14:41
 ```
 
 - `exchange` — shown once per exchange (a full agent run that ends with the agent waiting for user input). Wall time spans the whole run, including tool execution between turns; `in`/`out` are summed across turns; `TPS` averages the reliable (primary-branch) turns as tokens ÷ active-stream-window and is shown only when those turns carry at least half of the exchange's output tokens (otherwise `TPS —`). Single-turn exchanges show no line — the per-turn line already covers them.
 - `compacted` — compaction is a direct LLM call outside the agent loop, so no per-turn line ever appears for it. This line reports the compaction's wall time and the summarization call's token usage (when reported), followed by the trigger reason (`manual`, `threshold`, or `overflow`). It lands just below pi's own "Compacted from N tokens" notice — deliberately, see the note below.
-- **Completion clock** (`finished at HH:MM`, `aborted at HH:MM`, or `at HH:MM` on the compaction line) — local 24-hour time, minute resolution. A wall-clock duration goes stale the moment you look away: `20m 44s` tells you how long the run took, not when it ended, so returning to a terminal cannot answer "did this finish just now, or has it been idle for hours?". The verb follows the state, so an interrupted run never reads as a clean finish.
+- `+compact` — token cost of the compaction passes that ran **inside** that exchange, kept out of `in`/`out`. A summarisation pass re-reads the transcript, so its input can exceed the whole exchange's own output; blending the two would hide the conversation behind bookkeeping. A pass with no reported usage adds no segment rather than a misleading zero. Its time is not shown because `7.1s`/`12m 6s` already contains it (a mid-run pass happens between turns of the run) — unlike its tokens, which no other field counted. - **Completion clock** (`finished at 14:23`, `aborted at 14:23`, or `at 14:23` on the compaction line) — minute resolution, because the field exists to answer "did this finish just now, or has it been idle for hours?". A wall-clock duration goes stale the moment you look away: `20m 44s` says how long a run took, not when it ended. The verb follows the state, so an interrupted run never reads as a clean finish.
+
+### Clock format: your locale, or an override
+
+The clock follows the runtime locale, so 12-hour locales get `2:23 PM` and 24-hour locales get `14:23`. The 12/24 choice, the leading zero, and the position and wording of the day-period marker all come from the locale (`2:23 PM` in en-US, `2:23 pm` in en-GB, `午後2:23` in ja-JP). One thing does not: the separator. CLDR writes Finnish time with a dot (`14.23`), and a status line wants one glyph set for its numbers, so hour and minute are always joined with `:`.
+
+Force a format with `PI_TPS_CLOCK=12` or `PI_TPS_CLOCK=24`; any other value (including unset) follows the locale.
+
+**The Linux gotcha, since it surprises people.** `Intl`'s locale comes from `LC_ALL`, then `LANG` — **not** `LC_TIME`, the variable coreutils' `date` consults, and not `LC_CTYPE` either (verified on Node 24). So on a box with `LANG=en_US.UTF-8` and per-category overrides like `LC_NUMERIC=fi_FI.UTF-8`, `Intl` reports en-US and the clock comes out 12-hour — even though `date +%X` in the same shell follows `LC_TIME`, and the desktop panel follows its own setting again (`org.gnome.desktop.interface clock-format` on GNOME, keyed differently on other desktops), which is what you actually look at all day. Nothing in the locale family moves the clock format on its own: `LC_ALL`/`LANG` move everything. So either point `LANG` at a 24-hour locale, or set `PI_TPS_CLOCK=24` and leave the locale alone.
 
 ### Why the compaction line is drawn one task late
 

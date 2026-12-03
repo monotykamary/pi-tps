@@ -162,10 +162,59 @@ interface TurnTiming {
   turnStartTimestamp: number; // wall-clock ms at turn_start, for correlating session energy entries
 }
 
+/**
+ * Token totals of the compaction passes that ran *during* an exchange, folded
+ * into its summary line. Counted separately from turn telemetry on purpose:
+ * compaction is a direct LLM call whose tokens are not attributable to any
+ * turn, and its output is a summary rather than an answer.
+ */
+export interface CompactionFold {
+  count: number;
+  input: number;
+  output: number;
+}
+
 /** Per-exchange (agent run) accumulator for the settled-run summary line */
 export interface ExchangeAccumulator {
   runStartMs: number; // performance.now() at the run's first turn_start
   turns: TurnTelemetry[];
+  compaction: CompactionFold;
+}
+
+// ─── Clock format ─────────────────────────────────────────────────────────
+
+/**
+ * How to render a wall-clock time. `hour12 === undefined` means "ask the
+ * locale", which is what most users want.
+ *
+ * The locale that `Intl` asks is the one V8 picked at process start from
+ * `LC_ALL` → `LANG`. Worth knowing because it is *not* the whole POSIX locale
+ * family: `LC_TIME` — the variable coreutils' `date` consults — is ignored by
+ * V8, as is `LC_CTYPE` (both verified on Node 24). So a desktop configured
+ * with `LANG=en_US.UTF-8` and per-category `LC_*` overrides gets the en-US
+ * 12-hour clock from `Intl`, whatever `date +%X` prints, and whatever the
+ * desktop panel shows.
+ */
+export interface ClockFormat {
+  locale?: string;
+  hour12?: boolean;
+}
+
+/**
+ * Env override for the clock format, read once per activation: `12` or `24`.
+ * Deliberately an environment variable rather than a setting: the value is
+ * personal rather than per-project, it must not need a schema key in pi's
+ * settings, and a flag would have to be retyped on every launch. Anything else
+ * (including unset) follows the locale, so the default stays zero-config.
+ */
+const CLOCK_FORMAT_ENV = 'PI_TPS_CLOCK';
+
+/** @internal Exported for testing only. */
+export function resolveClockFormat(raw: string | undefined): ClockFormat {
+  const value = (raw ?? '').trim().toLowerCase();
+  if (value === '12' || value === '12h' || value === 'am/pm') return { hour12: true };
+  if (value === '24' || value === '24h') return { hour12: false };
+  return {};
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -317,8 +366,8 @@ export function formatDuration(totalSeconds: number): string {
 }
 
 /**
- * Format an epoch-ms timestamp as local wall-clock time, `HH:MM` (24-hour,
- * zero-padded).
+ * Format an epoch-ms timestamp as a local wall-clock time in the user's
+ * convention: `14:23` for a 24-hour locale, `2:23 PM` for a 12-hour one.
  *
  * The point of this field is a *reference point for elapsed time*: a settled
  * exchange line reads "20m 44s" long after the run ended, and without a
@@ -326,17 +375,36 @@ export function formatDuration(totalSeconds: number): string {
  * minute ago or has been sitting idle for hours. Minute granularity is the
  * right resolution — the question is "idle for hours?", not sub-minute timing.
  *
- * Deliberately manual rather than `toLocaleTimeString`: the latter inherits the
- * runtime locale and may render `2:23 PM` (or a different digit set), which
- * makes the output non-deterministic across machines and untestable without
- * pinning TZ. `getHours()`/`getMinutes()` are local-time accessors, so DST is
- * handled by the platform and a test can build its input from local components
- * and be TZ-independent.
+ * Built from `formatToParts` rather than `format()` so the *separator* is ours
+ * while the *hour cycle* is the locale's. Locale fidelity has to stop
+ * somewhere: CLDR renders Finnish time with a dot (`14.23`) and puts the
+ * day-period marker before the hour in CJK (`午後2:23`). A terminal status line
+ * wants one glyph set for all the numbers on it, so hour and minute are always
+ * joined with `:`; the 12/24 choice, the leading zero, and the position and
+ * wording of the day-period marker stay with the locale. ICU pads the marker
+ * with a narrow no-break space (U+202F) in some versions, which reads as a
+ * stray character when the line is copied — normalized to a plain space.
  * @internal Exported for testing only.
  */
-export function formatClockTime(ms: number): string {
-  const d = new Date(ms);
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+export function formatClockTime(ms: number, clock: ClockFormat = {}): string {
+  const options: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit' };
+  if (clock.hour12 !== undefined) options.hour12 = clock.hour12;
+  const parts = new Intl.DateTimeFormat(clock.locale, options).formatToParts(new Date(ms));
+
+  let out = '';
+  for (const part of parts) {
+    if (part.type === 'hour') {
+      out += part.value;
+    } else if (part.type === 'minute') {
+      out += `:${part.value}`; // replaces the locale separator: 14.23 → 14:23
+    } else if (part.type === 'dayPeriod') {
+      const marker = part.value.replace(/[\u00a0\u202f]/g, ' ').trim();
+      if (marker) out += `${out ? ' ' : ''}${marker}`;
+    }
+    // 'literal' and 'timeZoneName' are dropped: the separator is replaced
+    // above and a status line has no business naming a timezone.
+  }
+  return out;
 }
 
 /**
@@ -380,14 +448,20 @@ function composeDisplayString(t: TurnTelemetry): string {
  * deterministic and testable. The trailing field says *when*, since the wall
  * duration alone goes stale the moment the user looks away: `finished at
  * 14:23` / `aborted at 14:23` — the verb follows the state, so an aborted run
- * never reads as having finished cleanly.
+ * never reads as having finished cleanly. `clock` is the caller's clock format;
+ * `compaction` carries any compaction passes that ran inside the run.
  */
 export function composeExchangeString(
   turns: TurnTelemetry[],
-  wallMs: number,
-  aborted: boolean,
-  finishedAtMs: number
+  opts: {
+    wallMs: number;
+    aborted: boolean;
+    finishedAtMs: number;
+    clock?: ClockFormat;
+    compaction?: CompactionFold;
+  }
 ): string | null {
+  const { wallMs, aborted, finishedAtMs, clock, compaction } = opts;
   if (turns.length <= 1) return null;
 
   let input = 0;
@@ -416,6 +490,24 @@ export function composeExchangeString(
   parts.push(formatDuration(wallMs / 1000));
   parts.push(`in ${formatNumber(input)}`);
   parts.push(`out ${formatNumber(output)}`);
+
+  // Compaction tokens, as their own labelled segment rather than folded into
+  // in/out: the turn totals above are "what the conversation cost", and a
+  // summarisation call that re-read the transcript is a different quantity —
+  // one pass of a compaction can exceed the whole exchange's own output, so
+  // blending them would hide the conversation behind bookkeeping. Kept next to
+  // the other token fields because that is where "what did this cost" is read.
+  // Wall time is deliberately absent: it is already inside `wallMs` (a mid-run
+  // pass happens between turns of the run), unlike tokens, which no other field
+  // counted. A compaction with no reported usage (extension-provided) adds no
+  // segment at all rather than a misleading zero.
+  if (compaction && compaction.count > 0 && (compaction.input > 0 || compaction.output > 0)) {
+    const times = compaction.count > 1 ? `×${compaction.count}` : '';
+    parts.push(
+      `+compact${times} in ${formatNumber(compaction.input)} out ${formatNumber(compaction.output)}`
+    );
+  }
+
   if (stallMs > 0) {
     parts.push(`stall ${formatDuration(stallMs / 1000)}×${stallCount}`);
   }
@@ -431,8 +523,8 @@ export function composeExchangeString(
   }
   parts.push(
     aborted
-      ? `aborted at ${formatClockTime(finishedAtMs)}`
-      : `finished at ${formatClockTime(finishedAtMs)}`
+      ? `aborted at ${formatClockTime(finishedAtMs, clock)}`
+      : `finished at ${formatClockTime(finishedAtMs, clock)}`
   );
 
   return parts.join(' · ');
@@ -661,6 +753,10 @@ function buildTelemetry(
 // ─── Extension ──────────────────────────────────────────────────────────────
 
 export default function tpsExtension(pi: ExtensionAPI) {
+  // Clock format for the summary lines, resolved once: PI_TPS_CLOCK overrides
+  // the locale, and an unset/unknown value means "follow the locale".
+  const clock = resolveClockFormat(process.env[CLOCK_FORMAT_ENV]);
+
   // Current turn timing state
   let currentTiming: TurnTiming | null = null;
 
@@ -793,7 +889,11 @@ export default function tpsExtension(pi: ExtensionAPI) {
     const turnStartMs = performance.now();
     // First turn of a new exchange: start the run wall clock.
     if (exchange === null) {
-      exchange = { runStartMs: turnStartMs, turns: [] };
+      exchange = {
+        runStartMs: turnStartMs,
+        turns: [],
+        compaction: { count: 0, input: 0, output: 0 },
+      };
     }
     currentTiming = {
       turnIndex: _event.turnIndex,
@@ -999,12 +1099,13 @@ export default function tpsExtension(pi: ExtensionAPI) {
   // with an "aborted" marker.
   pi.on('agent_settled', (event: AgentSettledEvent, ctx: ExtensionContext) => {
     if (exchange === null) return;
-    const line = composeExchangeString(
-      exchange.turns,
-      performance.now() - exchange.runStartMs,
-      event.aborted,
-      Date.now()
-    );
+    const line = composeExchangeString(exchange.turns, {
+      wallMs: performance.now() - exchange.runStartMs,
+      aborted: event.aborted,
+      finishedAtMs: Date.now(),
+      clock,
+      compaction: exchange.compaction,
+    });
     exchange = null;
     if (line !== null && ctx.hasUI) {
       ctx.ui.notify(line, 'info');
@@ -1044,6 +1145,18 @@ export default function tpsExtension(pi: ExtensionAPI) {
     const wallMs = performance.now() - compactStartMs;
     compactStartMs = null;
 
+    // Fold the pass into the running exchange, if there is one. Mid-run
+    // compaction (threshold, or overflow recovery) fires after the last turn's
+    // `turn_end` and before `agent_settled` — verified against a real host with
+    // a small context window, since the whole fold depends on that order. A
+    // manual /compact on an idle session has no exchange, so it reports only on
+    // its own line.
+    if (exchange !== null) {
+      exchange.compaction.count++;
+      exchange.compaction.input += event.compactionEntry.usage?.input ?? 0;
+      exchange.compaction.output += event.compactionEntry.usage?.output ?? 0;
+    }
+
     const parts: string[] = [`compacted: ${formatDuration(wallMs / 1000)}`];
     const usage = event.compactionEntry.usage;
     if (usage) {
@@ -1051,7 +1164,7 @@ export default function tpsExtension(pi: ExtensionAPI) {
       if (typeof usage.output === 'number') parts.push(`out ${formatNumber(usage.output)}`);
     }
     parts.push(event.reason);
-    parts.push(`at ${formatClockTime(Date.now())}`);
+    parts.push(`at ${formatClockTime(Date.now(), clock)}`);
     const line = parts.join(' · ');
 
     const notify = ctx.hasUI ? ctx.ui.notify : null;

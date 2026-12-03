@@ -52,20 +52,36 @@ function makeTurn(
 /**
  * Fixed completion stamp for the pure tests, built from local Date components
  * so the rendered `finished at 14:23` holds in whatever TZ the suite runs in.
+ * `CLOCK` pins 24-hour rendering, so these expectations do not depend on the
+ * locale of the machine running the suite (Node's default locale follows LANG,
+ * which is en-US on most CI runners — 12-hour, `2:23 PM`).
  */
 const FINISHED_AT = new Date(2026, 11, 3, 14, 23).getTime();
+const CLOCK = { hour12: false };
+
+/** Shorthand for the option object shared by the pure tests. */
+function opts(
+  extra: Partial<{
+    wallMs: number;
+    aborted: boolean;
+    finishedAtMs: number;
+    clock: { locale?: string; hour12?: boolean };
+    compaction: { count: number; input: number; output: number };
+  }> = {}
+) {
+  return { wallMs: 5000, aborted: false, finishedAtMs: FINISHED_AT, clock: CLOCK, ...extra };
+}
 
 describe('composeExchangeString (pure)', () => {
   it('returns null for zero or one turn (single-turn exchanges are covered by the per-turn line)', () => {
-    expect(composeExchangeString([], 5000, false, FINISHED_AT)).toBeNull();
-    expect(composeExchangeString([makeTurn()], 5000, false, FINISHED_AT)).toBeNull();
+    expect(composeExchangeString([], opts())).toBeNull();
+    expect(composeExchangeString([makeTurn()], opts())).toBeNull();
   });
 
   it('sums turns, tokens, and computes average TPS over measurable turns', () => {
     // Two identical turns: 200 out over 200ms active stream each →
     // 400 / 0.4s = 1000 tok/s.
-    const line = composeExchangeString([makeTurn(), makeTurn()], 5000, false, FINISHED_AT);
-    expect(line).toBe(
+    expect(composeExchangeString([makeTurn(), makeTurn()], opts())).toBe(
       'exchange: 2 turns · 5.0s · in 2K · out 400 · TPS 1000.0 tok/s · finished at 14:23'
     );
   });
@@ -76,9 +92,7 @@ describe('composeExchangeString (pure)', () => {
     // (200 + 300) / 0.4s = 1250 tok/s; stall total 100ms × 1.
     const line = composeExchangeString(
       [makeTurn({ stallMs: 100, stallCount: 1 }), makeTurn({ output: 300, streamMs: 300 })],
-      5000,
-      false,
-      FINISHED_AT
+      opts()
     );
     expect(line).toContain('stall 0.1s×1');
     expect(line).toContain('TPS 1250.0 tok/s');
@@ -91,9 +105,7 @@ describe('composeExchangeString (pure)', () => {
         makeTurn({ output: 1000, streamMs: 1000 }),
         makeTurn({ output: 3000, streamMs: 1000, primary: false, tps: null }),
       ],
-      5000,
-      false,
-      FINISHED_AT
+      opts()
     );
     expect(line).toContain('TPS —');
   });
@@ -105,9 +117,7 @@ describe('composeExchangeString (pure)', () => {
         makeTurn({ output: 3000, streamMs: 1000 }),
         makeTurn({ output: 1000, streamMs: 1000, primary: false, tps: null }),
       ],
-      5000,
-      false,
-      FINISHED_AT
+      opts()
     );
     expect(line).toContain('TPS 3000.0 tok/s');
   });
@@ -115,9 +125,7 @@ describe('composeExchangeString (pure)', () => {
   it('reports TPS — when no turn is measurable', () => {
     const line = composeExchangeString(
       [makeTurn({ primary: false, tps: null }), makeTurn({ primary: false, tps: null })],
-      5000,
-      false,
-      FINISHED_AT
+      opts()
     );
     expect(line).toContain('TPS —');
   });
@@ -125,14 +133,54 @@ describe('composeExchangeString (pure)', () => {
   it('appends the completion clock so a long wall time has a reference point', () => {
     // The field exists to answer "has this been sitting here for hours, or did
     // it just end?" — which the duration alone cannot once the reader looks away.
-    const line = composeExchangeString([makeTurn(), makeTurn()], 5000, false, FINISHED_AT);
+    const line = composeExchangeString([makeTurn(), makeTurn()], opts());
     expect(line?.endsWith('finished at 14:23')).toBe(true);
   });
 
+  it('renders the clock in 12-hour form when the clock format says so', () => {
+    const line = composeExchangeString(
+      [makeTurn(), makeTurn()],
+      opts({ clock: { locale: 'en-US', hour12: true } })
+    );
+    expect(line).toMatch(/finished at 2:23 PM$/);
+  });
+
   it('marks an aborted run by its state, so it never reads as a clean finish', () => {
-    const line = composeExchangeString([makeTurn(), makeTurn()], 5000, true, FINISHED_AT);
+    const line = composeExchangeString([makeTurn(), makeTurn()], opts({ aborted: true }));
     expect(line?.endsWith('aborted at 14:23')).toBe(true);
     expect(line).not.toContain('finished at');
+  });
+
+  it('reports compaction tokens as their own segment, not folded into in/out', () => {
+    // The turn totals are "what the conversation cost"; a summarisation pass
+    // that re-read the transcript is a different quantity and must stay
+    // separately visible — hence a `+compact` segment, positioned with the
+    // other token fields and before stall/TPS.
+    const line = composeExchangeString(
+      [makeTurn(), makeTurn()],
+      opts({ compaction: { count: 1, input: 51_000, output: 1_400 } })
+    );
+    expect(line).toContain('in 2K · out 400 · +compact in 51K out 1.4K · TPS 1000.0 tok/s');
+  });
+
+  it('counts repeated compaction passes in the segment', () => {
+    const line = composeExchangeString(
+      [makeTurn(), makeTurn()],
+      opts({ compaction: { count: 2, input: 100_000, output: 2_800 } })
+    );
+    expect(line).toContain('+compact×2 in 100K out 2.8K');
+  });
+
+  it('omits the segment when no compaction ran, or when it reported no tokens', () => {
+    const turns = [makeTurn(), makeTurn()];
+    expect(
+      composeExchangeString(turns, opts({ compaction: { count: 0, input: 0, output: 0 } }))
+    ).not.toContain('+compact');
+    // An extension-provided compaction carries no usage: nothing to say, so no
+    // segment rather than a misleading `in 0 out 0`.
+    expect(
+      composeExchangeString(turns, opts({ compaction: { count: 1, input: 0, output: 0 } }))
+    ).not.toContain('+compact');
   });
 });
 
@@ -214,6 +262,59 @@ describe('pi-tps extension — exchange aggregate (event flow)', () => {
     const line = fixture.notifySpy.mock.calls[2][0] as string;
     expect(line).toMatch(/^exchange: 2 turns · /);
     expect(line).toContain('aborted');
+  });
+
+  it('folds a mid-run compaction into the aggregate line', async () => {
+    // Mid-run compaction fires after the last turn's turn_end and before
+    // agent_settled, so the pass belongs to the run that is about to be
+    // reported — and its tokens appear nowhere else in that line.
+    await runTurn(fixture, 0, { input: 100, output: 200 });
+    await runTurn(fixture, 1, { input: 150, output: 300 });
+    fixture.handlers['session_before_compact']?.({}, fixture.mockCtx);
+    await tick(5);
+    fixture.handlers['session_compact']?.(
+      {
+        type: 'session_compact',
+        compactionEntry: { usage: { input: 51_000, output: 1_400 } },
+        reason: 'threshold',
+        willRetry: false,
+      },
+      fixture.mockCtx
+    );
+    await tick(20); // the compaction line is deferred one macrotask
+    settle(fixture);
+
+    const aggregate = fixture.notifySpy.mock.calls
+      .map((c) => c[0] as string)
+      .find((l) => l.startsWith('exchange:'));
+    expect(aggregate).toContain('+compact in 51K out 1.4K');
+  });
+
+  it('does not fold an idle manual compaction into the next run', async () => {
+    // /compact on an idle session has no exchange in flight: it reports on its
+    // own line and must not leak into the following run's totals.
+    fixture.handlers['session_before_compact']?.({}, fixture.mockCtx);
+    await tick(5);
+    fixture.handlers['session_compact']?.(
+      {
+        type: 'session_compact',
+        compactionEntry: { usage: { input: 51_000, output: 1_400 } },
+        reason: 'manual',
+        willRetry: false,
+      },
+      fixture.mockCtx
+    );
+    await tick(20);
+
+    await runTurn(fixture, 0);
+    await runTurn(fixture, 1);
+    settle(fixture);
+
+    const aggregate = fixture.notifySpy.mock.calls
+      .map((c) => c[0] as string)
+      .find((l) => l.startsWith('exchange:'));
+    expect(aggregate).toMatch(/^exchange: 2 turns · /);
+    expect(aggregate).not.toContain('+compact');
   });
 
   it('resets between consecutive runs', async () => {

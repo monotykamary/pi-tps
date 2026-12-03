@@ -48,6 +48,11 @@ const home = await mkdtemp(join(tmpdir(), 'pi-tps-tui-home-'));
 const cwd = await mkdtemp(join(tmpdir(), 'pi-tps-tui-cwd-'));
 const previousCwd = process.cwd();
 process.env.PI_CODING_AGENT_DIR = home;
+// Pin the clock format so the expected `at 14:23` does not depend on the
+// machine's locale (Node's default locale follows LANG → en-US on most CI).
+// `??=` keeps an explicit value in the caller's environment useful: run with
+// PI_TPS_CLOCK=12 to see the 12-hour rendering on the real TUI.
+process.env.PI_TPS_CLOCK ??= '24';
 process.env.PI_SWARM_SPAWNED = '1'; // no reason-harness service
 process.env.PI_OFFLINE = '1';
 process.env.TERM = 'xterm-256color';
@@ -216,7 +221,9 @@ try {
       .slice(-4)
       .join(' | ')}`
   );
-  assert.match(line, /compacted: .+ · (manual|threshold|overflow) · at \d{2}:\d{2}/);
+  // The renderer pads each line to the terminal width, so anchor on the
+  // trimmed text — the completion clock must really be the last field.
+  assert.match(line.trimEnd(), /compacted: .+ · (manual|threshold|overflow) · at \d{2}:\d{2}$/);
 
   assert.deepEqual(extensionErrors, [], 'no extension handler errors');
 

@@ -5,6 +5,8 @@
 - Add exchange-level summary: wall time, turn count, total tokens, stalls, and average TPS per completed agent run, shown when the agent settles and waits for user input.
 - Add compaction stats notification: wall time, summarization token usage, and trigger reason. Compaction bypasses the agent loop, so it previously produced no telemetry.
 - Add a completion clock to both summary lines (`finished at 14:23` / `aborted at 14:23`, and `at 14:23` on the compaction line), so a wall time read later still has a reference point for how long ago the run stopped.
+- The clock follows the runtime locale (12-hour `2:23 PM` vs 24-hour `14:23`), with `PI_TPS_CLOCK=12|24` as an override. Note that `Intl` reads `LC_ALL`/`LANG`, not `LC_TIME`, so a box with `LANG=en_US.UTF-8` gets the 12-hour clock regardless of its other `LC_*` settings.
+- Add a `+compact` segment to the exchange line, reporting the token cost of compaction passes that ran inside the run as their own field instead of folding them into `in`/`out`.
 - Fix: the compaction notification never reached the screen. `ui.notify` appends a status line to the TUI chat container, and pi clears and re-renders that container between the `session_compact` event and its own `compaction_end` — the line was drawn and erased in the same task. It is now deferred one macrotask, landing after the rebuild. Pinned by a new headless real-host check, `npm run test:tui` (`scripts/test-tui-compaction.mjs`), which drives the actual `InteractiveMode` over an injected terminal and asserts the line survives.
 
 ## 1.3.15
