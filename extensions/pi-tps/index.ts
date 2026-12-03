@@ -377,11 +377,20 @@ export function formatDuration(totalSeconds: number): string {
  *
  * Built from `formatToParts` rather than `format()` so the *separator* is ours
  * while the *hour cycle* is the locale's. Locale fidelity has to stop
- * somewhere: CLDR renders Finnish time with a dot (`14.23`) and puts the
- * day-period marker before the hour in CJK (`午後2:23`). A terminal status line
- * wants one glyph set for all the numbers on it, so hour and minute are always
- * joined with `:`; the 12/24 choice, the leading zero, and the position and
- * wording of the day-period marker stay with the locale. ICU pads the marker
+ * somewhere. CLDR renders Finnish time with a dot (`14.23`), and it is right
+ * to: that is written Finnish. The language authority prescribes it
+ * (Kielitoimiston ohjepankki: "tunnit ja minuutit erotetaan yleensä toisistaan
+ * pisteellä"), and Kielikello attributes the colon to the international
+ * standard SFS-EN 28601 while noting it is not generally followed in Finnish
+ * prose. CLDR 49 keeps the dot for `fi` and `da`, colon for `sv` and `nb`.
+ *
+ * The colon stays anyway, for a reason internal to this line rather than
+ * national style: `formatDuration` and the TPS figure already use `.` as a
+ * decimal separator (`stall 0.1s×16`, `TPS 54.9 tok/s`), so a dotted clock in
+ * the same sentence reads as a number — an argument that holds in every locale,
+ * which is why it is the one we act on. What does stay with the locale is the
+ * 12/24 choice, the leading zero, and the position and wording of the
+ * day-period marker (CJK keeps its front position, `午後2:23`). ICU pads the marker
  * with a narrow no-break space (U+202F) in some versions, which reads as a
  * stray character when the line is copied — normalized to a plain space.
  * @internal Exported for testing only.
