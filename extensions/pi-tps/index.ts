@@ -1218,7 +1218,11 @@ export default function tpsExtension(pi: ExtensionAPI) {
     });
     const line = composeExchangeFromAggregate(aggregate, clock);
     exchange = null;
-    if (line === null) return; // a run with no turns: nothing happened that a line could describe
+    // The only settle that composes to nothing is one with **no turns and no abort** (`turnCount < 1`
+    // and `!aborted`). An interrupted first turn does produce a line — and therefore a record — because
+    // the abort and the wait are the event, and no turn entry exists to carry them. See the guard in
+    // composeExchangeFromAggregate for why that case must not be silenced.
+    if (line === null) return;
 
     // Persist first, then draw — the ordering *is* the invariant. The notification lives in a chat
     // container the host rebuilds from session entries, so the entry is the record and the line is a
