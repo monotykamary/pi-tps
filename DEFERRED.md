@@ -26,6 +26,24 @@ Two things to settle first, both found while preparing it:
   cheaper alternative — drop our clock stamping — surrenders the locale override and the restart
   survival, which are the parts worth reviewing.
 
+**Owner's decision, same day (2026-12-04).** Keep both clocks mechanically, but the PR is **provisional**:
+open with the overlap as an explicit question and ask for a decision, not a merge. Siding with the
+maintainer is the reason — an inbound PR that re-implements a feature they shipped three commits ago
+tempts a whole-PR reject on "did they not check?", so saying it first is what makes it reviewable. If
+upstream's clock is strictly better, dropping ours is simply correct; if equal, a wash, take theirs; if
+ours is strictly better (locale override, survives the chat-container rebuild), make the case **and offer
+to rebuild it their way**. Open question: file the overlap as a short issue first and reference it from the
+PR (one issue + latency, but the design question gets answered before anyone reads 18 commits), or keep it
+inside the PR description.
+
+Authorship wording settled: *implementation, tests and docs by an AI agent (pi + Qwen 3.8 Flash Next) under
+my design direction and review*, with the note that the earliest version predates pleione (2026-11-14) and
+ran on Qwen 3.8 27B. Naming the model sets the capability expectation; there is no upstream policy to
+comply with, so it is disclosure, not compliance.
+
+Full package: `~/Documents/lmstudio_mcp/pi-tps-PR-REVIEW.md` — note that file is in the workspace, which is
+**not** a git repo, so this entry is the durable copy of the decisions and that file is the working draft.
+
 Upstream has **no contribution policy** (no CONTRIBUTING.md, no CoC, no PR template — `.github/` holds
 only FUNDING.yml and workflows), so the AI-authorship statement is a disclosure rather than compliance:
 AI-authored, human-directed, owner runs the verification and owns the decisions.
