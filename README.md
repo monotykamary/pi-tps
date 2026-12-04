@@ -254,6 +254,34 @@ session renders it in _its_ own clock format. Sessions written before the record
 the last turn's telemetry.
 Supports both the current structured `TurnTelemetry` format and legacy `{ message, timestamp }` entries for backward compatibility with session files created by earlier versions.
 
+### What this adds to the session file
+
+Restoring the line requires one new entry type: **`customType: 'tps-exchange'`**, appended once when an
+exchange settles. The change is **additive** — no existing entry changes shape, sessions written before it
+resume from the last turn's telemetry, and a `custom` entry is inert elsewhere: pi's session manager
+documents that _"plain custom entries are display/state entries and do not participate in context,"_ so the
+record costs no prompt tokens and is simply not read by anything that doesn't know the name.
+
+Fields are the scalars `composeExchangeFromAggregate` renders from: `turnCount`, `wallMs`, `input`, `output`,
+`stallMs`, `stallCount`, `measurableOut`, `activeStreamMs`, `aborted`, `finishedAtMs`, `compaction`.
+
+**Why store an aggregate when the per-turn telemetry is already in the file?** The rule is to persist what
+re-reading cannot recover, and three things qualify:
+
+- **The settle clock.** `finishedAtMs` is when the run *stopped*. A turn entry knows when that turn answered;
+  nothing in the file records the moment the exchange settled. It is stored as an epoch rather than a
+  formatted string because the clock format is a per-process setting, not a property of the past.
+- **Runs that wrote no turn entry.** A first turn interrupted before `turn_end` leaves no telemetry to sum.
+  For that case the aggregate is not a cache of something derivable — it is the only record the run happened,
+  and the only place its duration lives.
+- **One definition of the fold.** Storing the *turns array* would state each turn twice, and the two copies
+  would part company the first time the fold changed. So the aggregate holds the fold, the turn entries hold
+  the turns, and `composeExchangeFromAggregate` is the single renderer for both the live line and resume.
+
+The counter-example is deliberately *not* written: context fill. Every assistant entry carries its own
+`usage`, so the fill at any past round is already derivable from the file — copying it into an entry would be
+log pollution with no reader who needs it.
+
 ---
 
 ## Export command
