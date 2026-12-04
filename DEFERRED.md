@@ -8,32 +8,32 @@ compaction reporting, validated against the Pi host. Convention: see `~/.pi/agen
 
 ## Open
 
-### Post the pi-tps PR upstream at ~15:00 today (filed 2026-12-04)
+### Post the pi-tps PR upstream — ready to review, two blockers found (filed 2026-12-04)
 
-Three commits sit on `feat/exchange-stats`, all correctness, all verified live on host 1.8.0 today:
-`fc1726c` persist the aggregate so its `finished at` survives a restart; `6b87cc3` draw the line for
-single-turn exchanges too (the two lines share one `showStatus` slot, so nothing duplicates); `0958b97`
-report a run interrupted before its first turn ended (`exchange: aborted after 3.2s · at 11:47`).
-Live results: one-turn line renders singular with the clock; a restart restored the newest record
-byte-for-byte; Esc mid-thinking produced the abort line alongside pi's own "Operation aborted". and is being exercised by real use through this afternoon.
-**Gate:** the exchange line behaves, and a restart brings it back with its clock. Then draft and post
-the PR against `monotykamary/pi-tps`. Name in the description that it adds a **second custom entry
-type** to session files — `'tps-exchange'` — so anything enumerating custom types sees it (pi-tps's own
-export command, pi-xray's readers); both handle unknown types generically today. If the turn-line clock
-is added too (see chat, 2026-12-04), it ships as its **own commit** so upstream can take or drop the
-cosmetic change without unwinding the fix. Remove this item once posted.
+No time pressure (owner): the 15:00 target was only "the fork has run two weeks without trouble", and
+today's additions have been live-tested too. Owner reviews before posting. Full package:
+`~/Documents/lmstudio_mcp/pi-tps-PR-REVIEW.md` — commit table, evidence, schema note, authorship wording.
 
----
+Two things to settle first, both found while preparing it:
 
-## Resolved findings (kept because the next reader may re-open the question)
+- **`DEFERRED.md` is in the compare and must not go upstream.** Build the PR branch from upstream `main`
+  and take only `extensions/pi-tps/`, `scripts/test-tui-compaction.mjs`, `README.md`, `CHANGELOG.md`,
+  `.prettierignore`, `package.json`.
+- **Upstream `0aa556c` shipped `done HH:MM` on `agent_settled`** — inline `toLocaleTimeString`, system
+  locale, drawn rather than recorded. Same intent as our finish clock, so a rebase is required and a
+  call on the double clock. Recommendation in the package: keep both (turn-level `done`, exchange-level
+  `finished at`), disclose the overlap, let the maintainer merge the affordances if they want. The
+  cheaper alternative — drop our clock stamping — surrenders the locale override and the restart
+  survival, which are the parts worth reviewing.
 
-**"The compaction line never appears" — closed 2026-12-03.** The item filed 2026-12-02 listed three
-suspects (event name, silent failure path, boundary timing). All three are wrong. A real-host probe
-showed `session_before_compact` → `session_compact` both fire, `usage` present on the entry, no
-handler error; the extension produced the line every time. The cause was display lifecycle:
-`ctx.ui.notify(msg, 'info')` is `showStatus()`, a line appended to the TUI chat container, and pi
-clears and re-renders that container between `session_compact` and its own `compaction_end`. Drawing
-and erasure happened in one task. Fixed by deferring the notification one macrotask; pinned by
-`npm run test:tui`; the full mechanism is written into that script's header comment, which is
-where it stays maintainable — a comment that has to be re-verified every release is worth more than
-prose about one.
+Upstream has **no contribution policy** (no CONTRIBUTING.md, no CoC, no PR template — `.github/` holds
+only FUNDING.yml and workflows), so the AI-authorship statement is a disclosure rather than compliance:
+AI-authored, human-directed, owner runs the verification and owns the decisions.
+
+### Stress-test the fork on poseman work — rescheduled to this weekend (2026-12-04)
+
+Original plan was to gate the PR on a poseman run with the fork enabled; the owner had no bandwidth
+(Raven release). Not a blocker for posting — it is a load test of the exchange line under long agentic
+sessions with compaction, which is where `tps-exchange` records will pile up and where restore order
+matters. If it turns up anything, that is a follow-up PR. **Any findings stay local**: poseman data
+does not go into fixtures, PR text, or upstream issues (AGENTS.md, *Fixtures and shared data*).
