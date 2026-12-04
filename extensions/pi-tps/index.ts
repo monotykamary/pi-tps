@@ -460,19 +460,43 @@ function composeDisplayString(t: TurnTelemetry): string {
  * never reads as having finished cleanly. `clock` is the caller's clock format;
  * `compaction` carries any compaction passes that ran inside the run.
  */
-export function composeExchangeString(
-  turns: TurnTelemetry[],
-  opts: {
-    wallMs: number;
-    aborted: boolean;
-    finishedAtMs: number;
-    clock?: ClockFormat;
-    compaction?: CompactionFold;
-  }
-): string | null {
-  const { wallMs, aborted, finishedAtMs, clock, compaction } = opts;
-  if (turns.length <= 1) return null;
+/**
+ * What one finished exchange reports, as persisted (`customType: 'tps-exchange'`).
+ *
+ * The fold of its turns plus the run's own wall time and settle clock: exactly what
+ * `composeExchangeFromAggregate` needs, and nothing more. This record exists because the summary
+ * line was the one thing in this extension a restart erased. `ui.notify` writes into a chat
+ * container the host **rebuilds from session entries**, so a line that is not an entry cannot
+ * outlive a rebuild — which is why the aggregate is appended at settle and recomposed on resume.
+ *
+ * Scalars are stored rather than the composed string, so a resumed session renders the time in
+ * *its* clock format (`clock` is a per-process setting, not a property of the past); and rather
+ * than the turns array, because every turn already has an entry of its own — folding them in here
+ * would put one fact in two places, and the two would part company the first time the fold changed.
+ */
+export interface ExchangeTelemetry {
+  turnCount: number;
+  wallMs: number;
+  input: number;
+  output: number;
+  stallMs: number;
+  stallCount: number;
+  measurableOut: number;
+  activeStreamMs: number;
+  aborted: boolean;
+  finishedAtMs: number;
+  compaction: CompactionFold;
+}
 
+/**
+ * Fold a run's turns into the aggregate its summary line is drawn from. Pure, and split from the
+ * rendering so the same fold can be persisted at settle and re-read on resume without either side
+ * recomputing the other's work.
+ */
+export function foldExchange(
+  turns: TurnTelemetry[],
+  opts: { wallMs: number; aborted: boolean; finishedAtMs: number; compaction?: CompactionFold }
+): ExchangeTelemetry {
   let input = 0;
   let output = 0;
   let stallMs = 0;
@@ -493,12 +517,34 @@ export function composeExchangeString(
       activeStreamMs += Math.max(t.timing.streamMs - t.timing.stallMs, 0);
     }
   }
+  return {
+    turnCount: turns.length,
+    wallMs: opts.wallMs,
+    input,
+    output,
+    stallMs,
+    stallCount,
+    measurableOut,
+    activeStreamMs,
+    aborted: opts.aborted,
+    finishedAtMs: opts.finishedAtMs,
+    compaction: opts.compaction ?? { count: 0, input: 0, output: 0 },
+  };
+}
 
+/** Render an exchange aggregate — fresh or rehydrated — as the summary line. Pure. */
+export function composeExchangeFromAggregate(
+  agg: ExchangeTelemetry,
+  clock?: ClockFormat
+): string | null {
+  // The one-turn case has nothing to summarise beyond its own turn line, and that line is already
+  // on screen; a run of two or more is what the aggregate exists to describe.
+  if (agg.turnCount <= 1) return null;
   const parts: string[] = [];
-  parts.push(`exchange: ${turns.length} turns`);
-  parts.push(formatDuration(wallMs / 1000));
-  parts.push(`in ${formatNumber(input)}`);
-  parts.push(`out ${formatNumber(output)}`);
+  parts.push(`exchange: ${agg.turnCount} turns`);
+  parts.push(formatDuration(agg.wallMs / 1000));
+  parts.push(`in ${formatNumber(agg.input)}`);
+  parts.push(`out ${formatNumber(agg.output)}`);
 
   // Compaction tokens, as their own labelled segment rather than folded into
   // in/out: the turn totals above are "what the conversation cost", and a
@@ -510,33 +556,54 @@ export function composeExchangeString(
   // pass happens between turns of the run), unlike tokens, which no other field
   // counted. A compaction with no reported usage (extension-provided) adds no
   // segment at all rather than a misleading zero.
-  if (compaction && compaction.count > 0 && (compaction.input > 0 || compaction.output > 0)) {
-    const times = compaction.count > 1 ? `×${compaction.count}` : '';
+  if (
+    agg.compaction &&
+    agg.compaction.count > 0 &&
+    (agg.compaction.input > 0 || agg.compaction.output > 0)
+  ) {
+    const times = agg.compaction.count > 1 ? `×${agg.compaction.count}` : '';
     parts.push(
-      `+compact${times} in ${formatNumber(compaction.input)} out ${formatNumber(compaction.output)}`
+      `+compact${times} in ${formatNumber(agg.compaction.input)} out ${formatNumber(agg.compaction.output)}`
     );
   }
 
-  if (stallMs > 0) {
-    parts.push(`stall ${formatDuration(stallMs / 1000)}×${stallCount}`);
+  if (agg.stallMs > 0) {
+    parts.push(`stall ${formatDuration(agg.stallMs / 1000)}×${agg.stallCount}`);
   }
 
   // No aggregate window floor needed: the per-turn primary gate already
   // requires a ≥200ms active window per measurable turn (MIN_GENERATION_MS).
-  const coverageOk = output > 0 && measurableOut / output >= EXCHANGE_TPS_MIN_COVERAGE;
+  const coverageOk = agg.output > 0 && agg.measurableOut / agg.output >= EXCHANGE_TPS_MIN_COVERAGE;
   if (coverageOk) {
-    const tps = Math.round((measurableOut / (activeStreamMs / 1000)) * 10) / 10;
+    const tps = Math.round((agg.measurableOut / (agg.activeStreamMs / 1000)) * 10) / 10;
     parts.push(`TPS ${tps.toFixed(1)} tok/s`);
   } else {
     parts.push('TPS —');
   }
   parts.push(
-    aborted
-      ? `aborted at ${formatClockTime(finishedAtMs, clock)}`
-      : `finished at ${formatClockTime(finishedAtMs, clock)}`
+    agg.aborted
+      ? `aborted at ${formatClockTime(agg.finishedAtMs, clock)}`
+      : `finished at ${formatClockTime(agg.finishedAtMs, clock)}`
   );
 
   return parts.join(' · ');
+}
+
+/**
+ * Live path and existing tests both come through here: fold, then render. Kept as the named entry
+ * point so the (turns, opts) signature stays stable while the persisted shape is the aggregate.
+ */
+export function composeExchangeString(
+  turns: TurnTelemetry[],
+  opts: {
+    wallMs: number;
+    aborted: boolean;
+    finishedAtMs: number;
+    clock?: ClockFormat;
+    compaction?: CompactionFold;
+  }
+): string | null {
+  return composeExchangeFromAggregate(foldExchange(turns, opts), opts.clock);
 }
 
 /**
@@ -836,9 +903,10 @@ export default function tpsExtension(pi: ExtensionAPI) {
   // ── Rehydration ─────────────────────────────────────────────────────────
 
   /**
-   * Restore the most recent TPS notification on resume.
-   * Supports both structured (TurnTelemetry) and legacy ({ message, timestamp })
-   * entries for backwards compatibility with older session files.
+   * Restore the most recent TPS notification on resume, from whichever record is newer:
+   * an exchange aggregate (`tps-exchange`, which carries the settle clock) or a turn's
+   * structured TurnTelemetry. Legacy `{ message, timestamp }` entries are still read so
+   * older session files rehydrate too.
    * Deferred via setTimeout so it survives TUI clear+rebuild.
    */
   function restoreTPSNotification(ctx: ExtensionContext) {
@@ -846,6 +914,24 @@ export default function tpsExtension(pi: ExtensionAPI) {
     const entries = ctx.sessionManager.getBranch();
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i];
+      // An exchange aggregate outranks a turn line when it is the more recent record, and it is the
+      // one worth restoring: it ends with `finished at`, which is the field that stays readable after
+      // the user looks away. A record that renders to nothing — a one-turn run, or fields written by
+      // a future version we no longer recognise — must fall through to the turn line rather than
+      // restore silence.
+      if (entry.type === 'custom' && entry.customType === 'tps-exchange') {
+        const agg = entry.data as ExchangeTelemetry | null;
+        if (agg && typeof agg.turnCount === 'number' && typeof agg.finishedAtMs === 'number') {
+          const message = composeExchangeFromAggregate(agg, clock);
+          if (message) {
+            setTimeout(() => {
+              ctx.ui.notify(message, 'info');
+            }, 0);
+            break;
+          }
+        }
+        continue;
+      }
       if (entry.type === 'custom' && entry.customType === 'tps') {
         const data = entry.data as Record<string, unknown> | null;
         if (!data) continue;
@@ -1108,15 +1194,22 @@ export default function tpsExtension(pi: ExtensionAPI) {
   // with an "aborted" marker.
   pi.on('agent_settled', (event: AgentSettledEvent, ctx: ExtensionContext) => {
     if (exchange === null) return;
-    const line = composeExchangeString(exchange.turns, {
+    const aggregate = foldExchange(exchange.turns, {
       wallMs: performance.now() - exchange.runStartMs,
       aborted: event.aborted,
       finishedAtMs: Date.now(),
-      clock,
       compaction: exchange.compaction,
     });
+    const line = composeExchangeFromAggregate(aggregate, clock);
     exchange = null;
-    if (line !== null && ctx.hasUI) {
+    if (line === null) return; // a one-turn exchange says nothing its turn line has not already said
+
+    // Persist first, then draw — the ordering *is* the invariant. The notification lives in a chat
+    // container the host rebuilds from session entries, so the entry is the record and the line is a
+    // rendering of it; drawing without recording is exactly how this line came to vanish on resume.
+    pi.appendEntry('tps-exchange', aggregate);
+    cachedEntries.push({ type: 'custom', customType: 'tps-exchange' });
+    if (ctx.hasUI) {
       ctx.ui.notify(line, 'info');
     }
   });

@@ -44,7 +44,7 @@ pi install npm:@monotykamary/pi-tps
 - **Compaction stats**: Wall time + tokens of the compaction LLM call (which bypasses turn events), tagged with its trigger reason
 - **Completion clock**: Summary lines end in local `HH:MM`, so a wall time you read later still has a reference point ("finished at 14:23", not just "20m 44s")
 - **Status line**: Each turn reports TPS, TTFT, total time, tokens, and stalls in the chat, in dim text below the turn
-- **Persisted notifications**: Restored on session resume and `/tree` navigation (structured + legacy backward compatible)
+- **Persisted notifications**: turn telemetry _and_ the exchange summary line are recorded in the session file, and re-rendered on resume and `/tree` navigation (legacy entries still read)
 - **Export command**: Dump telemetry as JSONL with automatic tree re-chaining for web inspectors
 - **Extensible**: Emits `tps:telemetry` events so other extensions can react to telemetry
 
@@ -217,8 +217,20 @@ The extension uses a defense-in-depth strategy to produce reliable TPS:
 
 ## Rehydration
 
-When you resume a session (or navigate branches with `/tree`), pi-tps restores the most recent TPS notification — so you can see your last turn's stats after a reload.
+When you resume a session (or navigate branches with `/tree`), pi-tps restores the most recent TPS
+notification: the **exchange summary line** if the last thing that finished was an exchange, otherwise
+the last turn's line.
 
+Both are re-rendered from the session file rather than replayed from memory, because that is the only
+durable place a line can live. `ui.notify` draws into the TUI chat container, and pi **rebuilds that
+container from session entries** — so a notification with no entry of its own cannot outlive a rebuild,
+which is how the exchange line and its `finished at` used to disappear on restart. A settled exchange
+now appends a `tps-exchange` record holding the aggregate the line was drawn from (turn count, token
+totals, active streaming window, stalls, wall time, `aborted`, the compaction fold, and the settle clock
+as `finishedAtMs`), and resume recomposes it through the same pure renderer — so the restored line is
+identical to the one you saw. The epoch time is stored rather than a formatted string, so a resumed
+session renders it in _its_ own clock format. Sessions written before the record existed fall back to
+the last turn's telemetry.
 Supports both the current structured `TurnTelemetry` format and legacy `{ message, timestamp }` entries for backward compatibility with session files created by earlier versions.
 
 ---

@@ -221,6 +221,86 @@ function settle(fixture: TestFixture, aborted = false): void {
   fixture.handlers['agent_settled']?.({ type: 'agent_settled', aborted }, fixture.mockCtx);
 }
 
+describe('pi-tps extension — exchange aggregate persistence (round trip)', () => {
+  let fixture: TestFixture;
+
+  beforeEach(async () => {
+    fixture = createTestFixture();
+    await activateExtension(fixture);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /**
+   * The property the fix exists for: a restart must bring the summary line back *identically*,
+   * not approximately. Live line and restored line are produced by the same pure renderer from the
+   * same aggregate, so equality — not "contains TPS" — is the assertion. A second fixture stands in
+   * for the second process: no handler state survives into it, only the entry.
+   */
+  it('restores the identical summary line in a fresh process', async () => {
+    await runTurn(fixture, 0, { input: 100, output: 200 });
+    await runTurn(fixture, 1, { input: 150, output: 300 });
+    settle(fixture);
+
+    const live = fixture.notifySpy.mock.calls.at(-1)?.[0] as string;
+    expect(live).toContain('exchange: 2 turns');
+    expect(live).toMatch(/finished at /);
+
+    const written = fixture.appendEntrySpy.mock.calls.find((c) => c[0] === 'tps-exchange');
+    expect(written).toBeTruthy();
+
+    const next = createTestFixture();
+    await activateExtension(next);
+    next.mockEntries.push({ type: 'custom', customType: 'tps-exchange', data: written![1] });
+    next.handlers['session_start']?.({ reason: 'resume' }, next.mockCtx);
+    await tick();
+
+    const restored = next.notifySpy.mock.calls.at(-1)?.[0] as string;
+    expect(restored).toBe(live);
+  });
+
+  it('persists the settle clock, not the reading of a clock', async () => {
+    await runTurn(fixture, 0, { output: 200 });
+    await runTurn(fixture, 1, { output: 300 });
+    settle(fixture);
+    const agg = fixture.appendEntrySpy.mock.calls.find(
+      (c) => c[0] === 'tps-exchange'
+    )![1] as Record<string, unknown>;
+    // The record answers "when did it end", in epoch ms. A formatted string here would freeze the
+    // clock format of the process that wrote it into a file another process has to read.
+    expect(typeof agg.finishedAtMs).toBe('number');
+    expect(agg.finishedAtMs).toBeGreaterThan(0);
+    expect(JSON.stringify(agg)).not.toMatch(/AM|PM|finished at/);
+  });
+
+  it('an aborted run persists aborted, and restores as aborted', async () => {
+    await runTurn(fixture, 0, { output: 200 });
+    await runTurn(fixture, 1, { output: 300 });
+    settle(fixture, true);
+    const agg = fixture.appendEntrySpy.mock.calls.find((c) => c[0] === 'tps-exchange')![1] as {
+      aborted: boolean;
+    };
+    expect(agg.aborted).toBe(true);
+
+    const next = createTestFixture();
+    await activateExtension(next);
+    next.mockEntries.push({ type: 'custom', customType: 'tps-exchange', data: agg });
+    next.handlers['session_start']?.({ reason: 'resume' }, next.mockCtx);
+    await tick();
+    const restored = next.notifySpy.mock.calls.at(-1)?.[0] as string;
+    expect(restored).toMatch(/aborted at /);
+    expect(restored).not.toMatch(/finished at /);
+  });
+
+  it('a one-turn exchange writes no aggregate at all', async () => {
+    await runTurn(fixture, 0, { output: 200 });
+    settle(fixture);
+    expect(fixture.appendEntrySpy.mock.calls.some((c) => c[0] === 'tps-exchange')).toBe(false);
+  });
+});
+
 describe('pi-tps extension — exchange aggregate (event flow)', () => {
   let fixture: TestFixture;
 
