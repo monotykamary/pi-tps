@@ -8,7 +8,16 @@ compaction reporting, validated against the Pi host. Convention: see `~/.pi/agen
 
 ## Open
 
-_None._
+### Post the pi-tps PR upstream at ~15:00 today (filed 2026-12-04)
+
+`fc1726c` (persist the exchange aggregate so its `finished at` survives a restart) sits on
+`feat/exchange-stats` and is being exercised by real use through this afternoon.
+**Gate:** the exchange line behaves, and a restart brings it back with its clock. Then draft and post
+the PR against `monotykamary/pi-tps`. Name in the description that it adds a **second custom entry
+type** to session files — `'tps-exchange'` — so anything enumerating custom types sees it (pi-tps's own
+export command, pi-xray's readers); both handle unknown types generically today. If the turn-line clock
+is added too (see chat, 2026-12-04), it ships as its **own commit** so upstream can take or drop the
+cosmetic change without unwinding the fix. Remove this item once posted.
 
 ---
 
