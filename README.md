@@ -278,10 +278,6 @@ re-reading cannot recover, and three things qualify:
   would part company the first time the fold changed. So the aggregate holds the fold, the turn entries hold
   the turns, and `composeExchangeFromAggregate` is the single renderer for both the live line and resume.
 
-The counter-example is deliberately *not* written: context fill. Every assistant entry carries its own
-`usage`, so the fill at any past round is already derivable from the file — copying it into an entry would be
-log pollution with no reader who needs it.
-
 ---
 
 ## Export command
