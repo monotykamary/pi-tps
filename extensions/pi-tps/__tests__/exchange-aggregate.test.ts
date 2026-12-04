@@ -73,9 +73,13 @@ function opts(
 }
 
 describe('composeExchangeString (pure)', () => {
-  it('returns null for zero or one turn (single-turn exchanges are covered by the per-turn line)', () => {
+  it('composes nothing for an empty run, and a singular line for a one-turn run', () => {
     expect(composeExchangeString([], opts())).toBeNull();
-    expect(composeExchangeString([makeTurn()], opts())).toBeNull();
+    // Single turns are drawn because the aggregate and the last turn line share one slot: showStatus
+    // replaces the status line in place, so nothing is duplicated (see composeExchangeFromAggregate).
+    expect(composeExchangeString([makeTurn()], opts())).toBe(
+      'exchange: 1 turn · 5.0s · in 1K · out 200 · TPS 1000.0 tok/s · finished at 14:23'
+    );
   });
 
   it('sums turns, tokens, and computes average TPS over measurable turns', () => {
@@ -294,10 +298,23 @@ describe('pi-tps extension — exchange aggregate persistence (round trip)', () 
     expect(restored).not.toMatch(/finished at /);
   });
 
-  it('a one-turn exchange writes no aggregate at all', async () => {
+  it('a one-turn exchange still ends with the record line, singular and clocked', async () => {
+    // The case the suppression got wrong: after Esc or a short question, this is the only line the
+    // run leaves behind, so it has to carry the completion time even when it repeats the tokens.
     await runTurn(fixture, 0, { output: 200 });
     settle(fixture);
-    expect(fixture.appendEntrySpy.mock.calls.some((c) => c[0] === 'tps-exchange')).toBe(false);
+    const line = fixture.notifySpy.mock.calls.at(-1)?.[0] as string;
+    expect(line).toMatch(/^exchange: 1 turn · /);
+    expect(line).toMatch(/finished at /);
+    expect(fixture.appendEntrySpy.mock.calls.some((c) => c[0] === 'tps-exchange')).toBe(true);
+  });
+
+  it('an aborted one-turn run says so — the marker lives only in the aggregate', async () => {
+    await runTurn(fixture, 0, { output: 200 });
+    settle(fixture, true);
+    const line = fixture.notifySpy.mock.calls.at(-1)?.[0] as string;
+    expect(line).toMatch(/^exchange: 1 turn · /);
+    expect(line).toMatch(/aborted at /);
   });
 });
 
@@ -329,10 +346,12 @@ describe('pi-tps extension — exchange aggregate (event flow)', () => {
     expect(line).not.toContain('aborted');
   });
 
-  it('skips the aggregate line for single-turn exchanges', async () => {
+  it('draws the aggregate line for a single-turn exchange too', async () => {
+    // Two notifications, not one: the per-turn readout, then the record that overwrites its slot.
     await runTurn(fixture, 0);
     settle(fixture);
-    expect(fixture.notifySpy).toHaveBeenCalledTimes(1); // per-turn line only
+    expect(fixture.notifySpy).toHaveBeenCalledTimes(2);
+    expect(fixture.notifySpy.mock.calls.at(-1)?.[0]).toMatch(/^exchange: 1 turn · /);
   });
 
   it('marks aborted runs', async () => {

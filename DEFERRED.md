@@ -10,8 +10,8 @@ compaction reporting, validated against the Pi host. Convention: see `~/.pi/agen
 
 ### Post the pi-tps PR upstream at ~15:00 today (filed 2026-12-04)
 
-`fc1726c` (persist the exchange aggregate so its `finished at` survives a restart) sits on
-`feat/exchange-stats` and is being exercised by real use through this afternoon.
+Two commits sit on `feat/exchange-stats`: `fc1726c` (persist the exchange aggregate so its `finished at`
+survives a restart) and the follow-up that draws the line for single-turn exchanges too and is being exercised by real use through this afternoon.
 **Gate:** the exchange line behaves, and a restart brings it back with its clock. Then draft and post
 the PR against `monotykamary/pi-tps`. Name in the description that it adds a **second custom entry
 type** to session files — `'tps-exchange'` — so anything enumerating custom types sees it (pi-tps's own

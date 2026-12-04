@@ -441,8 +441,8 @@ function composeDisplayString(t: TurnTelemetry): string {
 /**
  * Compose the per-exchange (agent run) summary line: totals since the run's
  * first turn, shown once when the agent settles and waits for user input.
- * Returns null when there is nothing to show (fewer than 2 turns — the
- * single-turn case is already covered by its per-turn line).
+ * Returns null only for a run with no turns: a single-turn run still gets the line, because the
+ * aggregate and the last per-turn readout share one status slot rather than sitting side by side.
  *
  * Average TPS: Σ out / Σ active-stream-window over turns with a reliable
  * primary-branch measurement. Unmeasurable turns contribute neither tokens
@@ -537,11 +537,17 @@ export function composeExchangeFromAggregate(
   agg: ExchangeTelemetry,
   clock?: ClockFormat
 ): string | null {
-  // The one-turn case has nothing to summarise beyond its own turn line, and that line is already
-  // on screen; a run of two or more is what the aggregate exists to describe.
-  if (agg.turnCount <= 1) return null;
+  // Only a run with *no* turns composes to nothing. A one-turn exchange used to be suppressed on the
+  // theory that its per-turn line already said the same thing — which misreads how the host draws.
+  // `ui.notify(…, 'info')` reaches `showStatus()`, and showStatus **replaces the current status line
+  // in place** while it is still the last thing in the chat container, appending only when something
+  // has been drawn since. So the aggregate does not sit next to the final turn line; it overwrites
+  // it, in the same slot — earlier turns keep their own lines precisely because new output landed
+  // between them. Suppressing the line therefore did not avoid a duplicate, it removed the only
+  // completion record a single-turn run has: no `finished at`, and on an Esc, no `aborted` either.
+  if (agg.turnCount < 1) return null;
   const parts: string[] = [];
-  parts.push(`exchange: ${agg.turnCount} turns`);
+  parts.push(`exchange: ${agg.turnCount} ${agg.turnCount === 1 ? 'turn' : 'turns'}`);
   parts.push(formatDuration(agg.wallMs / 1000));
   parts.push(`in ${formatNumber(agg.input)}`);
   parts.push(`out ${formatNumber(agg.output)}`);
@@ -1202,7 +1208,7 @@ export default function tpsExtension(pi: ExtensionAPI) {
     });
     const line = composeExchangeFromAggregate(aggregate, clock);
     exchange = null;
-    if (line === null) return; // a one-turn exchange says nothing its turn line has not already said
+    if (line === null) return; // a run with no turns: nothing happened that a line could describe
 
     // Persist first, then draw — the ordering *is* the invariant. The notification lives in a chat
     // container the host rebuilds from session entries, so the entry is the record and the line is a

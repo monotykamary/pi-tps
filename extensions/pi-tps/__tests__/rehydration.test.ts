@@ -119,9 +119,10 @@ describe('pi-tps extension — rehydration', () => {
 
   it('falls through to the turn line when the aggregate renders to nothing', async () => {
     const { handlers, notifySpy, mockEntries } = fixture;
-    // turnCount <= 1 composes to null (one turn says nothing its turn line has not said). Restoring
-    // must not turn that into silence with a turn record sitting right underneath.
-    mockEntries.push(makeTpsEntry({ output: 300, tps: 21.0 }), makeExchangeEntry({ turnCount: 1 }));
+    // A record that composes to nothing — an empty run, or fields from some future writer — must not
+    // restore silence while a turn record sits right underneath it. (turnCount 1 is *not* such a
+    // case: single-turn runs draw, because the aggregate owns the status line's slot.)
+    mockEntries.push(makeTpsEntry({ output: 300, tps: 21.0 }), makeExchangeEntry({ turnCount: 0 }));
     handlers['session_start']?.({ reason: 'resume' }, fixture.mockCtx);
     await tick();
     const msg = notifySpy.mock.calls.at(-1)![0] as string;
