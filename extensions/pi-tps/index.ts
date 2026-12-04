@@ -545,7 +545,17 @@ export function composeExchangeFromAggregate(
   // it, in the same slot — earlier turns keep their own lines precisely because new output landed
   // between them. Suppressing the line therefore did not avoid a duplicate, it removed the only
   // completion record a single-turn run has: no `finished at`, and on an Esc, no `aborted` either.
-  if (agg.turnCount < 1) return null;
+  if (agg.turnCount < 1) {
+    // A run whose only turn was interrupted never reached `turn_end`, so there is no turn to count,
+    // no tokens to sum and no streaming window to divide by. Emitting `exchange: 0 turns · in 0 ·
+    // out 0 · TPS —` would report the shape of the record instead of what happened; those segments
+    // have no referent and are dropped. What *did* happen is the abort and how long the wait was, so
+    // the line keeps the wall time and the bare `at` clock — the same bare `at` the compaction line
+    // uses, where there is likewise no run to call finished. The `exchange:` prefix stays so the line
+    // is recognisable in scrollback beside its siblings.
+    if (!agg.aborted) return null; // a settle with no turns and no abort has nothing to report
+    return `exchange: aborted after ${formatDuration(agg.wallMs / 1000)} · at ${formatClockTime(agg.finishedAtMs, clock)}`;
+  }
   const parts: string[] = [];
   parts.push(`exchange: ${agg.turnCount} ${agg.turnCount === 1 ? 'turn' : 'turns'}`);
   parts.push(formatDuration(agg.wallMs / 1000));

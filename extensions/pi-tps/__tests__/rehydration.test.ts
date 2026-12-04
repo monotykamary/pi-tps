@@ -122,7 +122,8 @@ describe('pi-tps extension — rehydration', () => {
     // A record that composes to nothing — an empty run, or fields from some future writer — must not
     // restore silence while a turn record sits right underneath it. (turnCount 1 is *not* such a
     // case: single-turn runs draw, because the aggregate owns the status line's slot.)
-    mockEntries.push(makeTpsEntry({ output: 300, tps: 21.0 }), makeExchangeEntry({ turnCount: 0 }));
+    // turnCount 0 *with an abort* renders; turnCount 0 without one is the unrenderable case.
+    mockEntries.push(makeTpsEntry({ output: 300, tps: 21.0 }), makeExchangeEntry({ turnCount: 0, aborted: false }));
     handlers['session_start']?.({ reason: 'resume' }, fixture.mockCtx);
     await tick();
     const msg = notifySpy.mock.calls.at(-1)![0] as string;

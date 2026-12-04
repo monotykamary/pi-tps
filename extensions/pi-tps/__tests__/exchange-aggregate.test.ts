@@ -75,6 +75,10 @@ function opts(
 describe('composeExchangeString (pure)', () => {
   it('composes nothing for an empty run, and a singular line for a one-turn run', () => {
     expect(composeExchangeString([], opts())).toBeNull();
+    // ...but an interrupted run is a fact worth one line: it is the only record the user gets.
+    expect(composeExchangeString([], opts({ aborted: true }))).toBe(
+      'exchange: aborted after 5.0s · at 14:23'
+    );
     // Single turns are drawn because the aggregate and the last turn line share one slot: showStatus
     // replaces the status line in place, so nothing is duplicated (see composeExchangeFromAggregate).
     expect(composeExchangeString([makeTurn()], opts())).toBe(
@@ -307,6 +311,21 @@ describe('pi-tps extension — exchange aggregate persistence (round trip)', () 
     expect(line).toMatch(/^exchange: 1 turn · /);
     expect(line).toMatch(/finished at /);
     expect(fixture.appendEntrySpy.mock.calls.some((c) => c[0] === 'tps-exchange')).toBe(true);
+  });
+
+  it('an Esc before the first turn ends still leaves a line and a record', async () => {
+    // turn_start created the accumulator; turn_end never fired, so it holds zero turns. This is the
+    // shape a real Esc during a thinking block produces, and it used to compose to nothing.
+    fixture.handlers['turn_start']?.({ type: 'turn_start', turnIndex: 0, timestamp: Date.now() });
+    settle(fixture, true);
+    const line = fixture.notifySpy.mock.calls.at(-1)?.[0] as string;
+    expect(line).toMatch(/^exchange: aborted after /);
+    expect(line).toMatch(/ · at /);
+    expect(line).not.toMatch(/0 turns|in 0|out 0|TPS/);
+    const rec = fixture.appendEntrySpy.mock.calls.find((c) => c[0] === 'tps-exchange');
+    expect(rec).toBeTruthy();
+    expect((rec![1] as { turnCount: number; aborted: boolean }).turnCount).toBe(0);
+    expect((rec![1] as { aborted: boolean }).aborted).toBe(true);
   });
 
   it('an aborted one-turn run says so — the marker lives only in the aggregate', async () => {
