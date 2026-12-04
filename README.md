@@ -215,6 +215,27 @@ The extension uses a defense-in-depth strategy to produce reliable TPS:
 
 ---
 
+## Loading a change you just made
+
+Pi runs this package from a **snapshot checkout**, not from a working tree. When it is installed the
+way this fork's owner has it configured — a `packages` entry of
+`git:github.com/Technologicat/pi-tps@feat/exchange-stats` in `~/.pi/agent/settings.json` — the code pi
+loads lives under `~/.pi/agent/git/github.com/Technologicat/pi-tps`, and it only moves when the package
+is reconciled. A branch ref is not pinned, so:
+
+```sh
+git push origin HEAD              # the snapshot pulls from the remote, not from here
+pi update --extensions            # "Updated 1 package: … 1325bf3 -> 6b87cc3"
+# then restart pi: extensions are read at process startup
+```
+
+Forgetting the middle step looks exactly like a broken fix: the extension keeps rendering whatever the
+snapshot had, and no amount of restarting changes it. During active development, install from the
+working path instead — `pi install ~/Documents/lmstudio_mcp/pi-tps` — and a restart picks up uncommitted
+edits, with the push and reconcile saved for when the change is settled. A pinned source (tag, commit,
+or versioned npm spec) never moves on `update`; that is the point of pinning, but it is the wrong shape
+for a fork you are iterating on.
+
 ## Rehydration
 
 When you resume a session (or navigate branches with `/tree`), pi-tps restores the most recent TPS
