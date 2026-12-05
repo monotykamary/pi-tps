@@ -89,7 +89,13 @@ export interface TestFixture {
  * Call `activateExtension()` on the result to wire up the extension.
  */
 export function createTestFixture(): TestFixture {
-  const handlers: Record<string, (...args: unknown[]) => void> = {};
+  // Registered handlers, keyed by event, as a LIST. pi allows several listeners on one event, so an
+  // extension may bind the same event twice (pi-tps does: a per-turn completion line and the exchange
+  // aggregate). Assigning `handlers[event] = handler` kept only the last registration, which made the
+  // second one untestable — a test could not reach it, and could not even see that it had run.
+  const handlersByName: Record<string, Array<(...args: unknown[]) => void>> = {};
+  // Call-all façade, so existing tests keep writing `handlers.turn_end?.(...)`. Unregistered events are
+  // still `undefined`, which is what the `?.` in those call sites is there for.
   const commands: Record<string, { handler: (args: string, ctx: any) => Promise<void> }> = {};
   const notifySpy = vi.fn();
   const appendEntrySpy = vi.fn();
@@ -141,7 +147,7 @@ export function createTestFixture(): TestFixture {
 
   const mockPi: Partial<ExtensionAPI> = {
     on: vi.fn((event: string, handler: any) => {
-      handlers[event] = handler;
+      (handlersByName[event] ??= []).push(handler);
       return () => {};
     }),
     appendEntry: appendEntrySpy,
@@ -158,7 +164,17 @@ export function createTestFixture(): TestFixture {
 
   return {
     mockPi,
-    handlers,
+    handlers: new Proxy({} as Record<string, (...args: unknown[]) => void>, {
+      get: (_t, prop) => {
+        const list = handlersByName[prop as string];
+        if (!list?.length) return undefined;
+        return (...args: unknown[]) => list.forEach((h) => h(...args));
+      },
+      has: (_t, prop) => prop in handlersByName,
+      ownKeys: () => Object.keys(handlersByName),
+      getOwnPropertyDescriptor: (_t, prop) =>
+        prop in handlersByName ? { enumerable: true, configurable: true } : undefined,
+    }),
     commands,
     notifySpy,
     appendEntrySpy,

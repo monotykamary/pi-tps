@@ -67,6 +67,26 @@ interface ToolExecutionStartEvent {
   args: unknown;
 }
 
+interface AgentSettledEvent {
+  type: 'agent_settled';
+  aborted: boolean;
+}
+
+interface SessionCompactEvent {
+  type: 'session_compact';
+  compactionEntry: { usage?: { input?: number; output?: number } };
+  reason: 'manual' | 'threshold' | 'overflow';
+}
+
+interface SessionCompactFailedEvent {
+  type: 'session_compact_failed';
+  reason: 'manual' | 'threshold' | 'overflow';
+  errorMessage?: string;
+  aborted: boolean;
+  willRetry: boolean;
+  fromExtension: boolean;
+}
+
 // ─── Constants ──────────────────────────────────────────────────────────────
 
 /** Minimum gap between token updates to count as a stall (ms) */
@@ -75,10 +95,18 @@ const STALL_THRESHOLD_MS = 500;
 /** Event name emitted by pi-neuralwatt-provider per turn with energy-billed cost data. */
 const NEURALWATT_ENERGY_EVENT = 'neuralwatt:turn-energy';
 
+/**
+ * Minimum fraction of exchange output tokens that must come from reliably
+ * measurable (primary-branch) turns before the aggregate TPS is shown.
+ * Below this, the "average" would describe only a minority of the
+ * exchange's output and is reported as "TPS —".
+ */
+const EXCHANGE_TPS_MIN_COVERAGE = 0.5;
+
 // ─── Data types ─────────────────────────────────────────────────────────────
 
 /** Structured telemetry persisted per turn in the session JSONL */
-interface TurnTelemetry {
+export interface TurnTelemetry {
   model: { provider: string; modelId: string };
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
   timing: {
@@ -132,6 +160,61 @@ interface TurnTiming {
   isToolCall: boolean; // tool_execution_start fired during this turn
   isPrimaryBranch: boolean; // TPS came from primary-branch (reliable) measurement
   turnStartTimestamp: number; // wall-clock ms at turn_start, for correlating session energy entries
+}
+
+/**
+ * Token totals of the compaction passes that ran *during* an exchange, folded
+ * into its summary line. Counted separately from turn telemetry on purpose:
+ * compaction is a direct LLM call whose tokens are not attributable to any
+ * turn, and its output is a summary rather than an answer.
+ */
+export interface CompactionFold {
+  count: number;
+  input: number;
+  output: number;
+}
+
+/** Per-exchange (agent run) accumulator for the settled-run summary line */
+export interface ExchangeAccumulator {
+  runStartMs: number; // performance.now() at the run's first turn_start
+  turns: TurnTelemetry[];
+  compaction: CompactionFold;
+}
+
+// ─── Clock format ─────────────────────────────────────────────────────────
+
+/**
+ * How to render a wall-clock time. `hour12 === undefined` means "ask the
+ * locale", which is what most users want.
+ *
+ * The locale that `Intl` asks is the one V8 picked at process start from
+ * `LC_ALL` → `LANG`. Worth knowing because it is *not* the whole POSIX locale
+ * family: `LC_TIME` — the variable coreutils' `date` consults — is ignored by
+ * V8, as is `LC_CTYPE` (both verified on Node 24). So a desktop configured
+ * with `LANG=en_US.UTF-8` and per-category `LC_*` overrides gets the en-US
+ * 12-hour clock from `Intl`, whatever `date +%X` prints, and whatever the
+ * desktop panel shows.
+ */
+export interface ClockFormat {
+  locale?: string;
+  hour12?: boolean;
+}
+
+/**
+ * Env override for the clock format, read once per activation: `12` or `24`.
+ * Deliberately an environment variable rather than a setting: the value is
+ * personal rather than per-project, it must not need a schema key in pi's
+ * settings, and a flag would have to be retyped on every launch. Anything else
+ * (including unset) follows the locale, so the default stays zero-config.
+ */
+const CLOCK_FORMAT_ENV = 'PI_TPS_CLOCK';
+
+/** @internal Exported for testing only. */
+export function resolveClockFormat(raw: string | undefined): ClockFormat {
+  const value = (raw ?? '').trim().toLowerCase();
+  if (value === '12' || value === '12h' || value === 'am/pm') return { hour12: true };
+  if (value === '24' || value === '24h') return { hour12: false };
+  return {};
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -283,6 +366,57 @@ export function formatDuration(totalSeconds: number): string {
 }
 
 /**
+ * Format an epoch-ms timestamp as a local wall-clock time in the user's
+ * convention: `14:23` for a 24-hour locale, `2:23 PM` for a 12-hour one.
+ *
+ * The point of this field is a *reference point for elapsed time*: a settled
+ * exchange line reads "20m 44s" long after the run ended, and without a
+ * completion clock the reader cannot tell whether the session finished a
+ * minute ago or has been sitting idle for hours. Minute granularity is the
+ * right resolution — the question is "idle for hours?", not sub-minute timing.
+ *
+ * Built from `formatToParts` rather than `format()` so the *separator* is ours
+ * while the *hour cycle* is the locale's. Locale fidelity has to stop
+ * somewhere. CLDR renders Finnish time with a dot (`14.23`), and it is right
+ * to: that is written Finnish. The language authority prescribes it
+ * (Kielitoimiston ohjepankki: "tunnit ja minuutit erotetaan yleensä toisistaan
+ * pisteellä"), and Kielikello attributes the colon to the international
+ * standard SFS-EN 28601 while noting it is not generally followed in Finnish
+ * prose. CLDR 49 keeps the dot for `fi` and `da`, colon for `sv` and `nb`.
+ *
+ * The colon stays anyway, for a reason internal to this line rather than
+ * national style: `formatDuration` and the TPS figure already use `.` as a
+ * decimal separator (`stall 0.1s×16`, `TPS 54.9 tok/s`), so a dotted clock in
+ * the same sentence reads as a number — an argument that holds in every locale,
+ * which is why it is the one we act on. What does stay with the locale is the
+ * 12/24 choice, the leading zero, and the position and wording of the
+ * day-period marker (CJK keeps its front position, `午後2:23`). ICU pads the marker
+ * with a narrow no-break space (U+202F) in some versions, which reads as a
+ * stray character when the line is copied — normalized to a plain space.
+ * @internal Exported for testing only.
+ */
+export function formatClockTime(ms: number, clock: ClockFormat = {}): string {
+  const options: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit' };
+  if (clock.hour12 !== undefined) options.hour12 = clock.hour12;
+  const parts = new Intl.DateTimeFormat(clock.locale, options).formatToParts(new Date(ms));
+
+  let out = '';
+  for (const part of parts) {
+    if (part.type === 'hour') {
+      out += part.value;
+    } else if (part.type === 'minute') {
+      out += `:${part.value}`; // replaces the locale separator: 14.23 → 14:23
+    } else if (part.type === 'dayPeriod') {
+      const marker = part.value.replace(/[\u00a0\u202f]/g, ' ').trim();
+      if (marker) out += `${out ? ' ' : ''}${marker}`;
+    }
+    // 'literal' and 'timeZoneName' are dropped: the separator is replaced
+    // above and a status line has no business naming a timezone.
+  }
+  return out;
+}
+
+/**
  * Compose the human-readable display string from structured telemetry.
  */
 function composeDisplayString(t: TurnTelemetry): string {
@@ -302,6 +436,190 @@ function composeDisplayString(t: TurnTelemetry): string {
     parts.push(`$${t.rateUsdPerMTokens.toFixed(2)}/M`);
   }
   return parts.join(' · ');
+}
+
+/**
+ * Compose the per-exchange (agent run) summary line: totals since the run's
+ * first turn, shown once when the agent settles and waits for user input.
+ * Returns null only for a run with no turns: a single-turn run still gets the line, because the
+ * aggregate and the last per-turn readout share one status slot rather than sitting side by side.
+ *
+ * Average TPS: Σ out / Σ active-stream-window over turns with a reliable
+ * primary-branch measurement. Unmeasurable turns contribute neither tokens
+ * nor time — the only unbiased pairing (their tokens lack a trustworthy
+ * window, and fallback windows mix measurement bases). The measurable
+ * subset must still carry ≥ EXCHANGE_TPS_MIN_COVERAGE of the exchange's
+ * output tokens, or the "average" would describe only a minority of the
+ * output and is reported as "TPS —".
+ *
+ * `finishedAtMs` is the epoch time the run stopped (the settle moment). It is
+ * an argument rather than `Date.now()` inside, so the pure function stays
+ * deterministic and testable. The trailing field says *when*, since the wall
+ * duration alone goes stale the moment the user looks away: `finished at
+ * 14:23` / `aborted at 14:23` — the verb follows the state, so an aborted run
+ * never reads as having finished cleanly. `clock` is the caller's clock format;
+ * `compaction` carries any compaction passes that ran inside the run.
+ */
+/**
+ * What one finished exchange reports, as persisted (`customType: 'tps-exchange'`).
+ *
+ * The fold of its turns plus the run's own wall time and settle clock: exactly what
+ * `composeExchangeFromAggregate` needs, and nothing more. This record exists because the summary
+ * line was the one thing in this extension a restart erased. `ui.notify` writes into a chat
+ * container the host **rebuilds from session entries**, so a line that is not an entry cannot
+ * outlive a rebuild — which is why the aggregate is appended at settle and recomposed on resume.
+ *
+ * Scalars are stored rather than the composed string, so a resumed session renders the time in
+ * *its* clock format (`clock` is a per-process setting, not a property of the past); and rather
+ * than the turns array, because every turn already has an entry of its own — folding them in here
+ * would put one fact in two places, and the two would part company the first time the fold changed.
+ */
+export interface ExchangeTelemetry {
+  turnCount: number;
+  wallMs: number;
+  input: number;
+  output: number;
+  stallMs: number;
+  stallCount: number;
+  measurableOut: number;
+  activeStreamMs: number;
+  aborted: boolean;
+  finishedAtMs: number;
+  compaction: CompactionFold;
+}
+
+/**
+ * Fold a run's turns into the aggregate its summary line is drawn from. Pure, and split from the
+ * rendering so the same fold can be persisted at settle and re-read on resume without either side
+ * recomputing the other's work.
+ */
+export function foldExchange(
+  turns: TurnTelemetry[],
+  opts: { wallMs: number; aborted: boolean; finishedAtMs: number; compaction?: CompactionFold }
+): ExchangeTelemetry {
+  let input = 0;
+  let output = 0;
+  let stallMs = 0;
+  let stallCount = 0;
+  let measurableOut = 0;
+  let activeStreamMs = 0;
+
+  for (const t of turns) {
+    input += t.tokens.input;
+    output += t.tokens.output;
+    stallMs += t.timing.stallMs;
+    stallCount += t.timing.stallCount;
+    if (t.isPrimaryBranch && t.timing.streamMs !== null) {
+      measurableOut += t.tokens.output;
+      // Active generation window: streaming span minus stalls — the same
+      // quantity the per-turn primary branch divides by. The cap logic may
+      // have clamped t.tps afterwards; isPrimaryBranch is cap-invariant.
+      activeStreamMs += Math.max(t.timing.streamMs - t.timing.stallMs, 0);
+    }
+  }
+  return {
+    turnCount: turns.length,
+    wallMs: opts.wallMs,
+    input,
+    output,
+    stallMs,
+    stallCount,
+    measurableOut,
+    activeStreamMs,
+    aborted: opts.aborted,
+    finishedAtMs: opts.finishedAtMs,
+    compaction: opts.compaction ?? { count: 0, input: 0, output: 0 },
+  };
+}
+
+/** Render an exchange aggregate — fresh or rehydrated — as the summary line. Pure. */
+export function composeExchangeFromAggregate(
+  agg: ExchangeTelemetry,
+  clock?: ClockFormat
+): string | null {
+  // Only a run with *no* turns composes to nothing. A one-turn exchange used to be suppressed on the
+  // theory that its per-turn line already said the same thing — which misreads how the host draws.
+  // `ui.notify(…, 'info')` reaches `showStatus()`, and showStatus **replaces the current status line
+  // in place** while it is still the last thing in the chat container, appending only when something
+  // has been drawn since. So the aggregate does not sit next to the final turn line; it overwrites
+  // it, in the same slot — earlier turns keep their own lines precisely because new output landed
+  // between them. Suppressing the line therefore did not avoid a duplicate, it removed the only
+  // completion record a single-turn run has: no `finished at`, and on an Esc, no `aborted` either.
+  if (agg.turnCount < 1) {
+    // A run whose only turn was interrupted never reached `turn_end`, so there is no turn to count,
+    // no tokens to sum and no streaming window to divide by. Emitting `exchange: 0 turns · in 0 ·
+    // out 0 · TPS —` would report the shape of the record instead of what happened; those segments
+    // have no referent and are dropped. What *did* happen is the abort and how long the wait was, so
+    // the line keeps the wall time and the bare `at` clock — the same bare `at` the compaction line
+    // uses, where there is likewise no run to call finished. The `exchange:` prefix stays so the line
+    // is recognisable in scrollback beside its siblings.
+    if (!agg.aborted) return null; // a settle with no turns and no abort has nothing to report
+    return `exchange: aborted after ${formatDuration(agg.wallMs / 1000)} · at ${formatClockTime(agg.finishedAtMs, clock)}`;
+  }
+  const parts: string[] = [];
+  parts.push(`exchange: ${agg.turnCount} ${agg.turnCount === 1 ? 'turn' : 'turns'}`);
+  parts.push(formatDuration(agg.wallMs / 1000));
+  parts.push(`in ${formatNumber(agg.input)}`);
+  parts.push(`out ${formatNumber(agg.output)}`);
+
+  // Compaction tokens, as their own labelled segment rather than folded into
+  // in/out: the turn totals above are "what the conversation cost", and a
+  // summarisation call that re-read the transcript is a different quantity —
+  // one pass of a compaction can exceed the whole exchange's own output, so
+  // blending them would hide the conversation behind bookkeeping. Kept next to
+  // the other token fields because that is where "what did this cost" is read.
+  // Wall time is deliberately absent: it is already inside `wallMs` (a mid-run
+  // pass happens between turns of the run), unlike tokens, which no other field
+  // counted. A compaction with no reported usage (extension-provided) adds no
+  // segment at all rather than a misleading zero.
+  if (
+    agg.compaction &&
+    agg.compaction.count > 0 &&
+    (agg.compaction.input > 0 || agg.compaction.output > 0)
+  ) {
+    const times = agg.compaction.count > 1 ? `×${agg.compaction.count}` : '';
+    parts.push(
+      `+compact${times} in ${formatNumber(agg.compaction.input)} out ${formatNumber(agg.compaction.output)}`
+    );
+  }
+
+  if (agg.stallMs > 0) {
+    parts.push(`stall ${formatDuration(agg.stallMs / 1000)}×${agg.stallCount}`);
+  }
+
+  // No aggregate window floor needed: the per-turn primary gate already
+  // requires a ≥200ms active window per measurable turn (MIN_GENERATION_MS).
+  const coverageOk = agg.output > 0 && agg.measurableOut / agg.output >= EXCHANGE_TPS_MIN_COVERAGE;
+  if (coverageOk) {
+    const tps = Math.round((agg.measurableOut / (agg.activeStreamMs / 1000)) * 10) / 10;
+    parts.push(`TPS ${tps.toFixed(1)} tok/s`);
+  } else {
+    parts.push('TPS —');
+  }
+  parts.push(
+    agg.aborted
+      ? `aborted at ${formatClockTime(agg.finishedAtMs, clock)}`
+      : `finished at ${formatClockTime(agg.finishedAtMs, clock)}`
+  );
+
+  return parts.join(' · ');
+}
+
+/**
+ * Live path and existing tests both come through here: fold, then render. Kept as the named entry
+ * point so the (turns, opts) signature stays stable while the persisted shape is the aggregate.
+ */
+export function composeExchangeString(
+  turns: TurnTelemetry[],
+  opts: {
+    wallMs: number;
+    aborted: boolean;
+    finishedAtMs: number;
+    clock?: ClockFormat;
+    compaction?: CompactionFold;
+  }
+): string | null {
+  return composeExchangeFromAggregate(foldExchange(turns, opts), opts.clock);
 }
 
 /**
@@ -527,6 +845,10 @@ function buildTelemetry(
 // ─── Extension ──────────────────────────────────────────────────────────────
 
 export default function tpsExtension(pi: ExtensionAPI) {
+  // Clock format for the summary lines, resolved once: PI_TPS_CLOCK overrides
+  // the locale, and an unset/unknown value means "follow the locale".
+  const clock = resolveClockFormat(process.env[CLOCK_FORMAT_ENV]);
+
   // Current turn timing state
   let currentTiming: TurnTiming | null = null;
 
@@ -550,6 +872,20 @@ export default function tpsExtension(pi: ExtensionAPI) {
     ctx: ExtensionContext;
   } | null = null;
 
+  // Per-exchange (agent run) aggregate: totals shown once at agent_settled.
+  // Created on the first turn_start of a run, cleared on settle and on
+  // session-scope changes (new session, tree navigation).
+  let exchange: ExchangeAccumulator | null = null;
+
+  // Wall-clock anchor for the compaction stats notification.
+  let compactStartMs: number | null = null;
+
+  // Upstream's completion clock (0aa556c), kept exactly as written and coexisting with the
+  // exchange aggregate handler below, which also fires at settle. So a settle today draws two
+  // lines: this one's turn-level `done 14:03` and the aggregate's `finished at 14:03`. That is
+  // deliberate pending the open question in the PR description — one affordance or two — and the
+  // reason the formatter here is NOT switched to formatClockTime: swapping a maintainer's
+  // `toLocaleTimeString` for ours inside the same change would settle that question by force.
   // A turn can end before tools, retries or queued continuations finish. Only
   // final settlement marks the assistant response as done.
   pi.on('before_agent_start', () => {
@@ -604,9 +940,10 @@ export default function tpsExtension(pi: ExtensionAPI) {
   // ── Rehydration ─────────────────────────────────────────────────────────
 
   /**
-   * Restore the most recent TPS notification on resume.
-   * Supports both structured (TurnTelemetry) and legacy ({ message, timestamp })
-   * entries for backwards compatibility with older session files.
+   * Restore the most recent TPS notification on resume, from whichever record is newer:
+   * an exchange aggregate (`tps-exchange`, which carries the settle clock) or a turn's
+   * structured TurnTelemetry. Legacy `{ message, timestamp }` entries are still read so
+   * older session files rehydrate too.
    * Deferred via setTimeout so it survives TUI clear+rebuild.
    */
   function restoreTPSNotification(ctx: ExtensionContext) {
@@ -614,6 +951,24 @@ export default function tpsExtension(pi: ExtensionAPI) {
     const entries = ctx.sessionManager.getBranch();
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i];
+      // An exchange aggregate outranks a turn line when it is the more recent record, and it is the
+      // one worth restoring: it ends with `finished at`, which is the field that stays readable after
+      // the user looks away. A record that renders to nothing — a one-turn run, or fields written by
+      // a future version we no longer recognise — must fall through to the turn line rather than
+      // restore silence.
+      if (entry.type === 'custom' && entry.customType === 'tps-exchange') {
+        const agg = entry.data as ExchangeTelemetry | null;
+        if (agg && typeof agg.turnCount === 'number' && typeof agg.finishedAtMs === 'number') {
+          const message = composeExchangeFromAggregate(agg, clock);
+          if (message) {
+            setTimeout(() => {
+              ctx.ui.notify(message, 'info');
+            }, 0);
+            break;
+          }
+        }
+        continue;
+      }
       if (entry.type === 'custom' && entry.customType === 'tps') {
         const data = entry.data as Record<string, unknown> | null;
         if (!data) continue;
@@ -638,6 +993,8 @@ export default function tpsExtension(pi: ExtensionAPI) {
 
   // Restore notification on session start/resume — skip only brand-new sessions
   pi.on('session_start', (_event, ctx) => {
+    exchange = null;
+    compactStartMs = null;
     cachedEntries = ctx.sessionManager.getEntries();
     restoreTPSNotification(ctx);
   });
@@ -646,6 +1003,8 @@ export default function tpsExtension(pi: ExtensionAPI) {
   pi.on('session_tree', (_event: SessionTreeEvent, ctx: ExtensionContext) => {
     pendingNeuralwattBilledCost = null;
     lastCommittedTurn = null;
+    exchange = null;
+    compactStartMs = null;
     cachedEntries = ctx.sessionManager.getEntries();
     restoreTPSNotification(ctx);
   });
@@ -656,9 +1015,21 @@ export default function tpsExtension(pi: ExtensionAPI) {
   pi.on('turn_start', (_event: TurnStartEvent) => {
     pendingNeuralwattBilledCost = null;
     lastCommittedTurn = null;
+    // Hoisted: the run wall clock shares this turn_start's timestamp, so
+    // the handler's performance.now() call count is unchanged (timing
+    // tests script one mocked clock reading per call slot).
+    const turnStartMs = performance.now();
+    // First turn of a new exchange: start the run wall clock.
+    if (exchange === null) {
+      exchange = {
+        runStartMs: turnStartMs,
+        turns: [],
+        compaction: { count: 0, input: 0, output: 0 },
+      };
+    }
     currentTiming = {
       turnIndex: _event.turnIndex,
-      turnStartMs: performance.now(),
+      turnStartMs,
       turnStartTimestamp: typeof _event.timestamp === 'number' ? _event.timestamp : Date.now(),
       lastUpdateMs: performance.now(),
       firstTokenMs: null,
@@ -797,6 +1168,12 @@ export default function tpsExtension(pi: ExtensionAPI) {
     const telemetry = buildTelemetry(timing, turnEndMs, billedCost);
     if (!telemetry) return;
 
+    // Accumulate for the per-exchange summary shown at agent_settled.
+    // Pushed before the TPS-cap logic mutates t.tps — the aggregate gates
+    // on isPrimaryBranch (set in buildTelemetry, cap-invariant) and the
+    // raw streaming windows, not on the possibly-clamped tps value.
+    if (exchange) exchange.turns.push(telemetry);
+
     // ── Dynamic TPS cap ────────────────────────────────────────────────
     // Only non-tool-call, primary-branch (reliable) measurements set the cap.
     // Tool-call turns get clamped to the cap to prevent inflation from
@@ -844,6 +1221,111 @@ export default function tpsExtension(pi: ExtensionAPI) {
 
     // Keep argument completion cache in sync with new entries
     cachedEntries.push({ type: 'custom', customType: 'tps' });
+  });
+
+  // ── Exchange aggregate ──────────────────────────────────────────────────
+
+  // One summary line per exchange: totals since the run's first turn, shown
+  // when the agent has fully settled (no retry/compaction/continuation left)
+  // and is waiting for user input. Aborted runs report their partial totals
+  // with an "aborted" marker.
+  pi.on('agent_settled', (event: AgentSettledEvent, ctx: ExtensionContext) => {
+    if (exchange === null) return;
+    const aggregate = foldExchange(exchange.turns, {
+      wallMs: performance.now() - exchange.runStartMs,
+      aborted: event.aborted,
+      finishedAtMs: Date.now(),
+      compaction: exchange.compaction,
+    });
+    const line = composeExchangeFromAggregate(aggregate, clock);
+    exchange = null;
+    // The only settle that composes to nothing is one with **no turns and no abort** (`turnCount < 1`
+    // and `!aborted`). An interrupted first turn does produce a line — and therefore a record — because
+    // the abort and the wait are the event, and no turn entry exists to carry them. See the guard in
+    // composeExchangeFromAggregate for why that case must not be silenced.
+    if (line === null) return;
+
+    // Persist first, then draw — the ordering *is* the invariant. The notification lives in a chat
+    // container the host rebuilds from session entries, so the entry is the record and the line is a
+    // rendering of it; drawing without recording is exactly how this line came to vanish on resume.
+    pi.appendEntry('tps-exchange', aggregate);
+    cachedEntries.push({ type: 'custom', customType: 'tps-exchange' });
+    if (ctx.hasUI) {
+      ctx.ui.notify(line, 'info');
+    }
+  });
+
+  // ── Compaction stats ────────────────────────────────────────────────────
+
+  // Compaction is a direct LLM call outside the agent loop — no turn or
+  // message events fire — so it never produces turn telemetry. Time it from
+  // the before/after session events and report the usage carried on the
+  // resulting compaction entry. No TPS: a single non-streaming call has no
+  // generation window to measure.
+  //
+  // Why the notify is deferred one macrotask (and why this line once looked
+  // like it never fired at all): pi emits `session_compact` *before* its own
+  // internal `compaction_end`, and the interactive-mode handler for that event
+  // wipes and re-renders the whole chat (`chatContainer.clear()` →
+  // `renderSessionEntries(...)` → its own "Compacted from N tokens" notice).
+  // A `ctx.ui.notify('info')` is `showStatus()`, i.e. a line appended to that
+  // same chat container — so a synchronous call here is erased in the same
+  // task, milliseconds after it was drawn. Events fire, tokens arrive, the
+  // line is simply eaten by the rebuild. A macrotask runs after the current
+  // task's microtask chain (the rebuild is synchronous up to its trailing
+  // await), so the line lands on the rebuilt chat. Same mechanism as
+  // `restoreTPSNotification`, which defers for the same reason.
+  //
+  // Capture `hasUI`/`ui.notify` synchronously: both are getters that call
+  // `assertActive()` and throw once the extension runtime is invalidated, and
+  // the timer can fire after a session swap or reload.
+  pi.on('session_before_compact', () => {
+    compactStartMs = performance.now();
+  });
+
+  pi.on('session_compact', (event: SessionCompactEvent, ctx: ExtensionContext) => {
+    if (compactStartMs === null) return;
+    const wallMs = performance.now() - compactStartMs;
+    compactStartMs = null;
+
+    // Fold the pass into the running exchange, if there is one. Mid-run
+    // compaction (threshold, or overflow recovery) fires after the last turn's
+    // `turn_end` and before `agent_settled` — verified against a real host with
+    // a small context window, since the whole fold depends on that order. A
+    // manual /compact on an idle session has no exchange, so it reports only on
+    // its own line.
+    if (exchange !== null) {
+      exchange.compaction.count++;
+      exchange.compaction.input += event.compactionEntry.usage?.input ?? 0;
+      exchange.compaction.output += event.compactionEntry.usage?.output ?? 0;
+    }
+
+    const parts: string[] = [`compacted: ${formatDuration(wallMs / 1000)}`];
+    const usage = event.compactionEntry.usage;
+    if (usage) {
+      if (typeof usage.input === 'number') parts.push(`in ${formatNumber(usage.input)}`);
+      if (typeof usage.output === 'number') parts.push(`out ${formatNumber(usage.output)}`);
+    }
+    parts.push(event.reason);
+    parts.push(`at ${formatClockTime(Date.now(), clock)}`);
+    const line = parts.join(' · ');
+
+    const notify = ctx.hasUI ? ctx.ui.notify : null;
+    if (notify) setTimeout(() => notify(line, 'info'), 0);
+  });
+
+  // Failed or cancelled compaction: drop the anchor, report nothing.
+  //
+  // The anchor must be cleared or a later compaction that somehow skips
+  // `session_before_compact` would time from this abandoned start. No line of
+  // our own on purpose: interactive-mode already surfaces the failure (a red
+  // `Compaction failed: …` for /compact, an error line in the chat for the
+  // automatic paths), so a second notice would state the same fact twice. The
+  // asymmetry with the success path is deliberate — success is what pi leaves
+  // unreported in a way pi-tps can improve on (wall time, summarization
+  // tokens), failure is not.
+  pi.on('session_compact_failed', (_event: SessionCompactFailedEvent) => {
+    compactStartMs = null;
   });
 
   // ── Export commands ─────────────────────────────────────────────────────
