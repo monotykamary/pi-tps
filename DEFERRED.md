@@ -32,9 +32,9 @@ maintainer is the reason — an inbound PR that re-implements a feature they shi
 tempts a whole-PR reject on "did they not check?", so saying it first is what makes it reviewable. If
 upstream's clock is strictly better, dropping ours is simply correct; if equal, a wash, take theirs; if
 ours is strictly better (locale override, survives the chat-container rebuild), make the case **and offer
-to rebuild it their way**. Open question: file the overlap as a short issue first and reference it from the
-PR (one issue + latency, but the design question gets answered before anyone reads 18 commits), or keep it
-inside the PR description.
+to rebuild it their way**. **Settled: the question goes in the PR description, no separate issue** — the expectation is that the
+maintainer discusses the overlap before reading commits regardless of which ticket it arrives in, so the
+extra issue is a second place for one conversation and pure bureaucracy.
 
 Authorship wording settled: *implementation, tests and docs by an AI agent (pi + Qwen 3.8 Flash Next) under
 my design direction and review*, with the note that the earliest version predates pleione (2026-11-14) and
