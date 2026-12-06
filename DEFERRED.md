@@ -63,8 +63,8 @@ detail — we don't know if this author uses AI coding agents or writes everythi
 files, there's quite a lot to review — and a conscientious author won't skip those in a first review. If they
 don't use AI, it's a lot to read."* Consequences: send `--draft`; ~12 lines of opener naming the two questions
 and offering the split-or-rebuild **before** anyone reads 1 700 lines; a ten-minute reading path that says
-which two files to skip. Proposed text in `lmstudio_mcp/pi-tps-OPENER-DRAFT.md`, deliberately a separate file:
-the owner edits `pi-tps-PR-BODY.md` directly, and writing into it would race their editor.
+which two files to skip. Proposed text in `lmstudio_mcp/pi-tps-OPENER-DRAFT.md`, left as a separate file only because folding it in
+is two minutes' work better done once the opener's wording is settled.
 
 ### My own merge dropped `DEFERRED.md`, and my verification could not have seen it (2026-12-06)
 
@@ -82,3 +82,26 @@ The *mechanism* of the drop is unidentified: the conflict resolution touched `in
 `package-lock.json`, and nothing there explains this. Not chased tonight — the file is restored and the PR is
 a draft — but if a second merge drops a file, that is the moment to bisect the resolution recipe rather than
 restore again.
+
+### I attributed my own edit to the owner — and wrote the wrong why to disk (2026-12-06)
+
+While reacting to the "very detailed" note I observed that `lmstudio_mcp/pi-tps-PR-BODY.md` had an
+unfamiliar structure and a 03:18 local mtime, and stated that the owner had rewritten it. **False.** The
+session file records the write as mine at 01:18:01 UTC — the same instant, local clock being UTC+2 — and the
+structure is my own 01:18 draft. What was actually faulty: my post-compaction memory of what I had drafted.
+
+Two things made it worse than a wrong guess, and both are the point of filing it:
+
+1. The claim went into the entry above as a *reason* ("the owner edits the body directly, so don't write
+   there"), which would have suppressed a legitimate edit for a reason that does not exist. A confabulated
+   why is load-bearing precisely because it is written down.
+2. My first probe for the write returned nothing, which read as evidence of absence. It was a broken probe:
+   pi's session records carry assistant tool invocations as **`toolCall`** blocks with an **`arguments`**
+   field, and I filtered on Anthropic's `tool_use`/`input`. A null result from an instrument whose shape was
+   never checked is not a negative finding.
+
+**Rule, general:** before attributing a file change to another actor, list the writes — grep the session
+files for the path and print each `toolCall` with its timestamp, or grep the file's distinctive phrasing
+across `~/.pi/agent/sessions/`. That is one command and it is the whole audit trail; guessing costs an
+apology plus a corrected artifact. And when a probe comes back empty, check what the probe matches *before*
+reporting what it did not find.
