@@ -42,7 +42,7 @@ pi install npm:@monotykamary/pi-tps
 - **Multi-message turns**: Aggregates tokens and timing across tool-call chains within one turn
 - **Notification banner**: Shows a transient popup with TPS, TTFT, total time, tokens, and stalls
 - **Completion notification**: After the assistant fully settles, the TPS notification includes `done` and the local completion time. Aborted runs do not show it.
-- **Persisted notifications**: The turn line _and_ the exchange summary line are recorded in the session file, so both come back on resume and `/tree` navigation (legacy entries still read)
+- **Persisted notifications**: Restored on session resume and `/tree` navigation (structured + legacy backward compatible), and the exchange summary line now persists with them
 - **Compaction stats**: Wall time + tokens of the compaction LLM call (which bypasses turn events), tagged with its trigger reason
 - **Completion clock**: The exchange and compaction lines end in their own local `HH:MM` (`finished at 14:23`, `aborted at 14:23`), so a wall time read later still has a reference point.
 - **Export command**: Dump telemetry as JSONL with automatic tree re-chaining for web inspectors
@@ -116,9 +116,7 @@ compacted: 14.2s · in 51.3K · out 2.1K · threshold · at 14:41
 
 The clock follows the runtime locale, so 12-hour locales get `2:23 PM` and 24-hour locales get `14:23`. The hour cycle, the leading zero and the day-period marker all come from the locale (`2:23 PM` in en-US, `2:23 pm` in en-GB, `午後2:23` in ja-JP); the separator is always `:`. CLDR writes Finnish time with a dot (`14.23`) because that is written Finnish — the language authority prescribes it ([Kielitoimiston ohjepankki](https://kielitoimistonohjepankki.fi/ohje/ajanilmaukset-kellonajat-merkinta-ja-taivutus/): "tunnit ja minuutit erotetaan yleensä toisistaan pisteellä"), and [Kielikello](https://kielikello.fi/ajan-ilmaiseminen/) attributes the colon to the international standard SFS-EN 28601 while noting it is not generally followed in Finnish prose. CLDR 49 keeps the dot for `fi` and `da`, colon for `sv` and `nb`.
 
-
 Force a format with `PI_TPS_CLOCK=12` or `PI_TPS_CLOCK=24`; any other value (including unset) follows the locale.
-
 
 ### $/M-tokens rate
 
@@ -194,6 +192,16 @@ The extension uses a defense-in-depth strategy to produce reliable TPS:
 2. **Fallback** — When primary conditions fail but ≥2 updates exist and total generation time ≥50ms. Uses the full generation window (includes TTFT, so it underestimates — safe by design). Applies partial stall reduction when stalls dominate.
 
 3. **Null** — Returns `null` (displayed as `—`) when the timing is structurally unidentifiable: burst delivery (all tokens arrive in the same tick), too few chunks, or generation time too short for a reliable rate.
+
+---
+
+## Rehydration
+
+When you resume a session (or navigate branches with `/tree`), pi-tps restores the most recent TPS notification — so you can see your last turn's stats after a reload. The same mechanism now restores the **exchange summary line** as well: when the last thing to finish was
+an exchange rather than a single turn, that line comes back — completion clock and all, including for runs
+too short or too interrupted to have written a turn record.
+
+Supports both the current structured `TurnTelemetry` format and legacy `{ message, timestamp }` entries for backward compatibility with session files created by earlier versions.
 
 ---
 
