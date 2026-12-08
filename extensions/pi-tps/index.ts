@@ -372,27 +372,15 @@ export function formatDuration(totalSeconds: number): string {
  * The point of this field is a *reference point for elapsed time*: a settled
  * exchange line reads "20m 44s" long after the run ended, and without a
  * completion clock the reader cannot tell whether the session finished a
- * minute ago or has been sitting idle for hours. Minute granularity is the
- * right resolution — the question is "idle for hours?", not sub-minute timing.
+ * minute ago or has been sitting idle for hours.
  *
- * Built from `formatToParts` rather than `format()` so the *separator* is ours
- * while the *hour cycle* is the locale's. Locale fidelity has to stop
- * somewhere. CLDR renders Finnish time with a dot (`14.23`), and it is right
- * to: that is written Finnish. The language authority prescribes it
- * (Kielitoimiston ohjepankki: "tunnit ja minuutit erotetaan yleensä toisistaan
- * pisteellä"), and Kielikello attributes the colon to the international
- * standard SFS-EN 28601 while noting it is not generally followed in Finnish
- * prose. CLDR 49 keeps the dot for `fi` and `da`, colon for `sv` and `nb`.
- *
- * The colon stays anyway, for a reason internal to this line rather than
- * national style: `formatDuration` and the TPS figure already use `.` as a
- * decimal separator (`stall 0.1s×16`, `TPS 54.9 tok/s`), so a dotted clock in
- * the same sentence reads as a number — an argument that holds in every locale,
- * which is why it is the one we act on. What does stay with the locale is the
- * 12/24 choice, the leading zero, and the position and wording of the
- * day-period marker (CJK keeps its front position, `午後2:23`). ICU pads the marker
- * with a narrow no-break space (U+202F) in some versions, which reads as a
- * stray character when the line is copied — normalized to a plain space.
+ * Built from `formatToParts` rather than `format()` so the *separator* is ours while the
+ * *hour cycle* stays the locale's — CLDR writes Finnish time with a dot (`14.23`) and
+ * Japanese puts its day-period marker up front (`午後2:23`). The colon wins on a reason
+ * internal to this line: `TPS 54.9 tok/s` and `stall 0.1s×16` already use `.` as a decimal
+ * separator, so a dotted clock in the same sentence reads as a number. ICU pads the
+ * day-period marker with a narrow no-break space (U+202F) in some versions; normalized to
+ * a plain space.
  * @internal Exported for testing only.
  */
 export function formatClockTime(ms: number, clock: ClockFormat = {}): string {
@@ -454,8 +442,7 @@ function composeDisplayString(t: TurnTelemetry): string {
  *
  * `finishedAtMs` is the epoch time the run stopped (the settle moment). It is
  * an argument rather than `Date.now()` inside, so the pure function stays
- * deterministic and testable. The trailing field says *when*, since the wall
- * duration alone goes stale the moment the user looks away: `finished at
+ * deterministic and testable. The trailing field says *when*, `finished at
  * 14:23` / `aborted at 14:23` — the verb follows the state, so an aborted run
  * never reads as having finished cleanly. `clock` is the caller's clock format;
  * `compaction` carries any compaction passes that ran inside the run.
@@ -464,15 +451,14 @@ function composeDisplayString(t: TurnTelemetry): string {
  * What one finished exchange reports, as persisted (`customType: 'tps-exchange'`).
  *
  * The fold of its turns plus the run's own wall time and settle clock: exactly what
- * `composeExchangeFromAggregate` needs, and nothing more. This record exists because the summary
- * line was the one thing in this extension a restart erased. `ui.notify` writes into a chat
- * container the host **rebuilds from session entries**, so a line that is not an entry cannot
- * outlive a rebuild — which is why the aggregate is appended at settle and recomposed on resume.
+ * `composeExchangeFromAggregate` needs, and nothing more. This record exists because the summary line
+ * has nowhere else to live: `ui.notify` writes into a chat container the host **rebuilds from session
+ * entries**, so a line that is not an entry cannot outlive a rebuild — which is why the aggregate is
+ * appended at settle and recomposed on resume.
  *
  * Scalars are stored rather than the composed string, so a resumed session renders the time in
  * *its* clock format (`clock` is a per-process setting, not a property of the past); and rather
- * than the turns array, because every turn already has an entry of its own — folding them in here
- * would put one fact in two places, and the two would part company the first time the fold changed.
+ * than the turns array, because every turn already has an entry of its own.
  */
 export interface ExchangeTelemetry {
   turnCount: number;
@@ -537,14 +523,11 @@ export function composeExchangeFromAggregate(
   agg: ExchangeTelemetry,
   clock?: ClockFormat
 ): string | null {
-  // Only a run with *no* turns composes to nothing. A one-turn exchange used to be suppressed on the
-  // theory that its per-turn line already said the same thing — which misreads how the host draws.
-  // `ui.notify(…, 'info')` reaches `showStatus()`, and showStatus **replaces the current status line
-  // in place** while it is still the last thing in the chat container, appending only when something
-  // has been drawn since. So the aggregate does not sit next to the final turn line; it overwrites
-  // it, in the same slot — earlier turns keep their own lines precisely because new output landed
-  // between them. Suppressing the line therefore did not avoid a duplicate, it removed the only
-  // completion record a single-turn run has: no `finished at`, and on an Esc, no `aborted` either.
+  // Only a run with *no* turns composes to nothing. A one-turn exchange gets the line too, because
+  // the aggregate and the final turn readout share one slot: `ui.notify(…, 'info')` reaches
+  // `showStatus()`, which **replaces the current status line in place** while it is still the last
+  // thing in the chat container, appending only when something has been drawn since. Earlier turns
+  // keep their own lines precisely because new output landed between them.
   if (agg.turnCount < 1) {
     // A run whose only turn was interrupted never reached `turn_end`, so there is no turn to count,
     // no tokens to sum and no streaming window to divide by. Emitting `exchange: 0 turns · in 0 ·
@@ -564,10 +547,8 @@ export function composeExchangeFromAggregate(
 
   // Compaction tokens, as their own labelled segment rather than folded into
   // in/out: the turn totals above are "what the conversation cost", and a
-  // summarisation call that re-read the transcript is a different quantity —
-  // one pass of a compaction can exceed the whole exchange's own output, so
-  // blending them would hide the conversation behind bookkeeping. Kept next to
-  // the other token fields because that is where "what did this cost" is read.
+  // summarisation call that re-read the transcript is a different quantity.
+  // Kept next to the other token fields because that is where "what did this cost" is read.
   // Wall time is deliberately absent: it is already inside `wallMs` (a mid-run
   // pass happens between turns of the run), unlike tokens, which no other field
   // counted. A compaction with no reported usage (extension-provided) adds no
@@ -881,11 +862,13 @@ export default function tpsExtension(pi: ExtensionAPI) {
   let compactStartMs: number | null = null;
 
   // Upstream's completion clock (0aa556c), kept exactly as written and coexisting with the
-  // exchange aggregate handler below, which also fires at settle. So a settle today draws two
-  // lines: this one's turn-level `done 14:03` and the aggregate's `finished at 14:03`. That is
-  // deliberate pending the open question in the PR description — one affordance or two — and the
-  // reason the formatter here is NOT switched to formatClockTime: swapping a maintainer's
-  // `toLocaleTimeString` for ours inside the same change would settle that question by force.
+  // exchange aggregate handler below, which also fires at settle.
+  //
+  // TODO: one completion affordance, or two? Both clocks fire at settle and the host shows one
+  // status line per settle, so they contend for the same slot rather than both appearing. Open in
+  // the PR description. Until it is answered, the formatter below stays byte-for-byte as upstream
+  // wrote it — swapping a maintainer's `toLocaleTimeString` for `formatClockTime` inside this
+  // change would decide the question by force. Delete this TODO when the question is answered.
   // A turn can end before tools, retries or queued continuations finish. Only
   // final settlement marks the assistant response as done.
   pi.on('before_agent_start', () => {
@@ -1245,9 +1228,9 @@ export default function tpsExtension(pi: ExtensionAPI) {
     // composeExchangeFromAggregate for why that case must not be silenced.
     if (line === null) return;
 
-    // Persist first, then draw — the ordering *is* the invariant. The notification lives in a chat
-    // container the host rebuilds from session entries, so the entry is the record and the line is a
-    // rendering of it; drawing without recording is exactly how this line came to vanish on resume.
+    // The notification lives in a chat container the host rebuilds from session entries, so the
+    // entry is the persisted record and the line is an ephemeral rendering of it. Recorded first so
+    // a failure in the draw cannot cost the record.
     pi.appendEntry('tps-exchange', aggregate);
     cachedEntries.push({ type: 'custom', customType: 'tps-exchange' });
     if (ctx.hasUI) {
@@ -1263,8 +1246,7 @@ export default function tpsExtension(pi: ExtensionAPI) {
   // resulting compaction entry. No TPS: a single non-streaming call has no
   // generation window to measure.
   //
-  // Why the notify is deferred one macrotask (and why this line once looked
-  // like it never fired at all): pi emits `session_compact` *before* its own
+  // Why the notify is deferred one macrotask: pi emits `session_compact` *before* its own
   // internal `compaction_end`, and the interactive-mode handler for that event
   // wipes and re-renders the whole chat (`chatContainer.clear()` →
   // `renderSessionEntries(...)` → its own "Compacted from N tokens" notice).
