@@ -7,7 +7,7 @@
 - Add a completion clock to the summary lines (`finished at 14:23`, `aborted at 14:23`, `at 14:23`).
 - Follow the runtime locale for the clock, with `PI_TPS_CLOCK=12|24` as an override.
 - Add a `+compact` segment: compaction cost as its own field instead of folded into `in`/`out`.
-- Fix: an aborted exchange now leaves a line (`aborted after 3.2s · at 11:47`); aborted runs were silent.
+- Fix: an aborted exchange now leaves a line (`aborted after 3.2s · at 11:47`); aborted exchanges were silent.
 - Show the summary line for single-turn exchanges too; the two lines share one status slot.
 
 ## 1.3.19

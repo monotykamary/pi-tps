@@ -174,9 +174,9 @@ export interface CompactionFold {
   output: number;
 }
 
-/** Per-exchange (agent run) accumulator for the settled-run summary line */
+/** Per-exchange accumulator: the totals behind the summary line shown at settle */
 export interface ExchangeAccumulator {
-  runStartMs: number; // performance.now() at the run's first turn_start
+  runStartMs: number; // performance.now() at the exchange's first turn_start
   turns: TurnTelemetry[];
   compaction: CompactionFold;
 }
@@ -370,7 +370,7 @@ export function formatDuration(totalSeconds: number): string {
  * convention: `14:23` for a 24-hour locale, `2:23 PM` for a 12-hour one.
  *
  * The point of this field is a *reference point for elapsed time*: a settled
- * exchange line reads "20m 44s" long after the run ended, and without a
+ * exchange line reads "20m 44s" long after the exchange ended, and without a
  * completion clock the reader cannot tell whether the session finished a
  * minute ago or has been sitting idle for hours.
  *
@@ -427,9 +427,9 @@ function composeDisplayString(t: TurnTelemetry): string {
 }
 
 /**
- * Compose the per-exchange (agent run) summary line: totals since the run's
+ * Compose the per-exchange summary line: totals since the exchange's
  * first turn, shown once when the agent settles and waits for user input.
- * Returns null only for a run with no turns: a single-turn run still gets the line, because the
+ * Returns null only for an exchange with no turns: a single-turn exchange still gets the line, because the
  * aggregate and the last per-turn readout share one status slot rather than sitting side by side.
  *
  * Average TPS: Σ out / Σ active-stream-window over turns with a reliable
@@ -440,17 +440,17 @@ function composeDisplayString(t: TurnTelemetry): string {
  * output tokens, or the "average" would describe only a minority of the
  * output and is reported as "TPS —".
  *
- * `finishedAtMs` is the epoch time the run stopped (the settle moment). It is
+ * `finishedAtMs` is the epoch time the exchange stopped (the settle moment). It is
  * an argument rather than `Date.now()` inside, so the pure function stays
  * deterministic and testable. The trailing field says *when*, `finished at
- * 14:23` / `aborted at 14:23` — the verb follows the state, so an aborted run
+ * 14:23` / `aborted at 14:23` — the verb follows the state, so an aborted exchange
  * never reads as having finished cleanly. `clock` is the caller's clock format;
- * `compaction` carries any compaction passes that ran inside the run.
+ * `compaction` carries any compaction passes that ran inside the exchange.
  */
 /**
  * What one finished exchange reports, as persisted (`customType: 'tps-exchange'`).
  *
- * The fold of its turns plus the run's own wall time and settle clock: exactly what
+ * The fold of its turns plus the exchange's own wall time and settle clock: exactly what
  * `composeExchangeFromAggregate` needs, and nothing more. This record exists because the summary line
  * has nowhere else to live: `ui.notify` writes into a chat container the host **rebuilds from session
  * entries**, so a line that is not an entry cannot outlive a rebuild — which is why the aggregate is
@@ -475,7 +475,7 @@ export interface ExchangeTelemetry {
 }
 
 /**
- * Fold a run's turns into the aggregate its summary line is drawn from. Pure, and split from the
+ * Fold an exchange's turns into the aggregate its summary line is drawn from. Pure, and split from the
  * rendering so the same fold can be persisted at settle and re-read on resume without either side
  * recomputing the other's work.
  */
@@ -523,18 +523,18 @@ export function composeExchangeFromAggregate(
   agg: ExchangeTelemetry,
   clock?: ClockFormat
 ): string | null {
-  // Only a run with *no* turns composes to nothing. A one-turn exchange gets the line too, because
+  // Only an exchange with *no* turns composes to nothing. A one-turn exchange gets the line too, because
   // the aggregate and the final turn readout share one slot: `ui.notify(…, 'info')` reaches
   // `showStatus()`, which **replaces the current status line in place** while it is still the last
   // thing in the chat container, appending only when something has been drawn since. Earlier turns
   // keep their own lines precisely because new output landed between them.
   if (agg.turnCount < 1) {
-    // A run whose only turn was interrupted never reached `turn_end`, so there is no turn to count,
+    // An exchange whose only turn was interrupted never reached `turn_end`, so there is no turn to count,
     // no tokens to sum and no streaming window to divide by. Emitting `exchange: 0 turns · in 0 ·
     // out 0 · TPS —` would report the shape of the record instead of what happened; those segments
     // have no referent and are dropped. What *did* happen is the abort and how long the wait was, so
     // the line keeps the wall time and the bare `at` clock — the same bare `at` the compaction line
-    // uses, where there is likewise no run to call finished. The `exchange:` prefix stays so the line
+    // uses, where there is likewise no exchange to call finished. The `exchange:` prefix stays so the line
     // is recognisable in scrollback beside its siblings.
     if (!agg.aborted) return null; // a settle with no turns and no abort has nothing to report
     return `exchange: aborted after ${formatDuration(agg.wallMs / 1000)} · at ${formatClockTime(agg.finishedAtMs, clock)}`;
@@ -549,8 +549,8 @@ export function composeExchangeFromAggregate(
   // in/out: the turn totals above are "what the conversation cost", and a
   // summarisation call that re-read the transcript is a different quantity.
   // Kept next to the other token fields because that is where "what did this cost" is read.
-  // Wall time is deliberately absent: it is already inside `wallMs` (a mid-run
-  // pass happens between turns of the run), unlike tokens, which no other field
+  // Wall time is deliberately absent: it is already inside `wallMs` (a mid-exchange
+  // pass happens between turns of the exchange), unlike tokens, which no other field
   // counted. A compaction with no reported usage (extension-provided) adds no
   // segment at all rather than a misleading zero.
   if (
@@ -842,7 +842,7 @@ export default function tpsExtension(pi: ExtensionAPI) {
 
   // pi-neuralwatt-provider emits billed cost during its turn_end handler. Keep
   // an early event only for the active turn; a late event corrects only the
-  // turn that was just committed. turnIndex resets to zero on every agent run,
+  // turn that was just committed. turnIndex resets to zero on every agent exchange,
   // so billed costs must never survive beyond either of those scopes.
   let pendingNeuralwattBilledCost: { turnIndex: number; costUsd: number } | null = null;
 
@@ -853,8 +853,8 @@ export default function tpsExtension(pi: ExtensionAPI) {
     ctx: ExtensionContext;
   } | null = null;
 
-  // Per-exchange (agent run) aggregate: totals shown once at agent_settled.
-  // Created on the first turn_start of a run, cleared on settle and on
+  // Per-exchange aggregate: totals shown once at agent_settled.
+  // Created on the first turn_start of an exchange, cleared on settle and on
   // session-scope changes (new session, tree navigation).
   let exchange: ExchangeAccumulator | null = null;
 
@@ -902,7 +902,7 @@ export default function tpsExtension(pi: ExtensionAPI) {
     }
 
     // Provider loaded after pi-tps: correct the turn we just committed. Do not
-    // cache this event; the same turnIndex can belong to the next agent run.
+    // cache this event; the same turnIndex can belong to the next exchange.
     const committed = lastCommittedTurn;
     if (!committed || committed.billedApplied || committed.turnIndex !== turnIndex) return;
 
@@ -936,7 +936,7 @@ export default function tpsExtension(pi: ExtensionAPI) {
       const entry = entries[i];
       // An exchange aggregate outranks a turn line when it is the more recent record, and it is the
       // one worth restoring: it ends with `finished at`, which is the field that stays readable after
-      // the user looks away. A record that renders to nothing — a one-turn run, or fields written by
+      // the user looks away. A record that renders to nothing — an one-turn exchange, or fields written by
       // a future version we no longer recognise — must fall through to the turn line rather than
       // restore silence.
       if (entry.type === 'custom' && entry.customType === 'tps-exchange') {
@@ -998,11 +998,11 @@ export default function tpsExtension(pi: ExtensionAPI) {
   pi.on('turn_start', (_event: TurnStartEvent) => {
     pendingNeuralwattBilledCost = null;
     lastCommittedTurn = null;
-    // Hoisted: the run wall clock shares this turn_start's timestamp, so
+    // Hoisted: the exchange wall clock shares this turn_start's timestamp, so
     // the handler's performance.now() call count is unchanged (timing
     // tests script one mocked clock reading per call slot).
     const turnStartMs = performance.now();
-    // First turn of a new exchange: start the run wall clock.
+    // First turn of a new exchange: start the exchange wall clock.
     if (exchange === null) {
       exchange = {
         runStartMs: turnStartMs,
@@ -1208,9 +1208,9 @@ export default function tpsExtension(pi: ExtensionAPI) {
 
   // ── Exchange aggregate ──────────────────────────────────────────────────
 
-  // One summary line per exchange: totals since the run's first turn, shown
+  // One summary line per exchange: totals since the exchange's first turn, shown
   // when the agent has fully settled (no retry/compaction/continuation left)
-  // and is waiting for user input. Aborted runs report their partial totals
+  // and is waiting for user input. Aborted exchanges report their partial totals
   // with an "aborted" marker.
   pi.on('agent_settled', (event: AgentSettledEvent, ctx: ExtensionContext) => {
     if (exchange === null) return;

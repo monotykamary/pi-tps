@@ -41,7 +41,7 @@ pi install npm:@monotykamary/pi-tps
 - **Burst discrimination**: Distinguishes genuine streaming from buffer-flush dispatch; shows `—` when the rate is structurally unidentifiable
 - **Multi-message turns**: Aggregates tokens and timing across tool-call chains within one turn
 - **Notification banner**: Shows a transient popup with TPS, TTFT, total time, tokens, and stalls
-- **Completion notification**: After the assistant fully settles, the TPS notification includes `done` and the local completion time. Aborted runs do not show it.
+- **Completion notification**: After the assistant fully settles, the TPS notification includes `done` and the local completion time. Aborted exchanges do not show it.
 - **Persisted notifications**: Restored on session resume and `/tree` navigation (structured + legacy backward compatible), and the exchange summary line now persists with them
 - **Compaction stats**: Wall time + tokens of the compaction LLM call (which bypasses turn events), tagged with its trigger reason
 - **Completion clock**: The exchange and compaction lines end in their own local `HH:MM` (`finished at 14:23`, `aborted at 14:23`), so a wall time read later still has a reference point.
@@ -107,10 +107,10 @@ exchange: 9 turns · 12m 6s · in 210K · out 11K · +compact in 88K out 2.4K ·
 compacted: 14.2s · in 51.3K · out 2.1K · threshold · at 14:41
 ```
 
-- `exchange` — shown once per exchange (a full agent run that ends with the agent waiting for user input). Wall time spans the whole run, including tool execution between turns; `in`/`out` are summed across turns; `TPS` averages the reliable (primary-branch) turns as tokens ÷ active-stream-window and is shown only when those turns carry at least half of the exchange's output tokens (otherwise `TPS —`). Single-turn exchanges get the line too: the aggregate and the last per-turn readout share one status slot (`ui.notify` → `showStatus` replaces the current status line in place), so nothing is duplicated — and it is the only place a short or aborted run's `finished at` / `aborted at` can appear.
+- `exchange` — shown once per exchange: everything from your message to the agent waiting for input. Wall time spans the whole exchange, including tool execution between turns; `in`/`out` are summed across turns; `TPS` averages the reliable (primary-branch) turns as tokens ÷ active-stream-window and is shown only when those turns carry at least half of the exchange's output tokens (otherwise `TPS —`). Single-turn exchanges get the line too: the aggregate and the last per-turn readout share one status slot (`ui.notify` → `showStatus` replaces the current status line in place), so nothing is duplicated — and it is the only place a short or aborted exchange's `finished at` / `aborted at` can appear.
 - `compacted` — compaction is a direct LLM call outside the agent loop, so no per-turn line ever appears for it. This line reports the compaction's wall time and the summarization call's token usage (when reported), followed by the trigger reason (`manual`, `threshold`, or `overflow`). It lands just below pi's own "Compacted from N tokens" notice.
-- `+compact` — token cost of the compaction passes that ran **inside** that exchange, kept out of `in`/`out`. A summarisation pass re-reads the transcript, so its input can exceed the whole exchange's own output; blending the two would hide the conversation behind bookkeeping. A pass with no reported usage adds no segment rather than a misleading zero. Its time is not shown because `7.1s`/`12m 6s` already contains it (a mid-run pass happens between turns of the run) — unlike its tokens, which no other field counted.
-- **Completion clock** (`finished at 14:23`, `aborted at 14:23`, or `at 14:23` on the compaction line). Exists to answer "did this finish just now, or has it been idle for hours?". The verb follows the state, so an interrupted run never reads as a clean finish.
+- `+compact` — token cost of the compaction passes that ran **inside** that exchange, kept out of `in`/`out`. A summarisation pass re-reads the transcript, so its input can exceed the whole exchange's own output; blending the two would hide the conversation behind bookkeeping. A pass with no reported usage adds no segment rather than a misleading zero. Its time is not shown because `7.1s`/`12m 6s` already contains it (a mid-exchange pass happens between turns of the exchange) — unlike its tokens, which no other field counted.
+- **Completion clock** (`finished at 14:23`, `aborted at 14:23`, or `at 14:23` on the compaction line). Exists to answer "did this finish just now, or has it been idle for hours?". The verb follows the state, so an interrupted exchange never reads as a clean finish.
 
 ### Clock format: your locale, or an override
 
@@ -198,7 +198,7 @@ The extension uses a defense-in-depth strategy to produce reliable TPS:
 ## Rehydration
 
 When you resume a session (or navigate branches with `/tree`), pi-tps restores the most recent TPS notification — so you can see your last turn's stats after a reload. The same mechanism now restores the **exchange summary line** as well: when the last thing to finish was
-an exchange rather than a single turn, that line comes back — completion clock and all, including for runs
+an exchange rather than a single turn, that line comes back — completion clock and all, including for exchanges
 too short or too interrupted to have written a turn record.
 
 Supports both the current structured `TurnTelemetry` format and legacy `{ message, timestamp }` entries for backward compatibility with session files created by earlier versions.
