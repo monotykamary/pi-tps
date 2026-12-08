@@ -23,7 +23,8 @@
     "lint:dead": "knip --no-gitignore",
     "pack:check": "npm pack --dry-run",
     "prepare": "simple-git-hooks 2>/dev/null || true",
-    "test:pi": "node scripts/test-pi-compat.mjs"
+    "test:pi": "node scripts/test-pi-compat.mjs",
+    "test:tui": "node scripts/test-tui-compaction.mjs"
   },
   "pi": {
     "extensions": [

@@ -85,6 +85,67 @@ describe('pi-tps extension — rehydration', () => {
     expect(notifySpy).toHaveBeenCalledWith(msg, 'info');
   });
 
+  /** A persisted exchange aggregate, as `agent_settled` writes it. */
+  function makeExchangeEntry(over: Record<string, unknown> = {}) {
+    return {
+      type: 'custom' as const,
+      customType: 'tps-exchange',
+      data: {
+        turnCount: 3,
+        wallMs: 52000,
+        input: 1200,
+        output: 640,
+        stallMs: 0,
+        stallCount: 0,
+        measurableOut: 640,
+        activeStreamMs: 32000,
+        aborted: false,
+        finishedAtMs: Date.UTC(2026, 11, 4, 8, 12, 0),
+        compaction: { count: 0, input: 0, output: 0 },
+        ...over,
+      },
+    };
+  }
+
+  it('restores the exchange aggregate, settle clock included, in preference to a turn line', async () => {
+    const { handlers, notifySpy, mockEntries } = fixture;
+    mockEntries.push(makeTpsEntry({ output: 300, tps: 21.0 }), makeExchangeEntry());
+    handlers['session_start']?.({ reason: 'resume' }, fixture.mockCtx);
+    await tick();
+    const msg = notifySpy.mock.calls.at(-1)![0] as string;
+    expect(msg).toContain('exchange: 3 turns');
+    expect(msg).toMatch(/finished at /);
+  });
+
+  it('falls through to the turn line when the aggregate renders to nothing', async () => {
+    const { handlers, notifySpy, mockEntries } = fixture;
+    // A record that composes to nothing — an empty run, or fields from some future writer — must not
+    // restore silence while a turn record sits right underneath it. (turnCount 1 is *not* such a
+    // case: single-turn runs draw, because the aggregate owns the status line's slot.)
+    // turnCount 0 *with an abort* renders; turnCount 0 without one is the unrenderable case.
+    mockEntries.push(
+      makeTpsEntry({ output: 300, tps: 21.0 }),
+      makeExchangeEntry({ turnCount: 0, aborted: false })
+    );
+    handlers['session_start']?.({ reason: 'resume' }, fixture.mockCtx);
+    await tick();
+    const msg = notifySpy.mock.calls.at(-1)![0] as string;
+    expect(msg).toContain('TPS 21.0');
+    expect(msg).not.toContain('exchange:');
+  });
+
+  it('prefers the most recent record when a run was interrupted mid-flight', async () => {
+    const { handlers, notifySpy, mockEntries } = fixture;
+    // The order a crash produces: a settled exchange, then a new run whose turn telemetry landed but
+    // which never settled. The newer fact is the turn line.
+    mockEntries.push(makeExchangeEntry(), makeTpsEntry({ output: 90, tps: 12.0 }));
+    handlers['session_start']?.({ reason: 'resume' }, fixture.mockCtx);
+    await tick();
+    const msg = notifySpy.mock.calls.at(-1)![0] as string;
+    expect(msg).toContain('TPS 12.0');
+    expect(msg).not.toContain('exchange:');
+  });
+
   it('should rehydrate legacy entries when no structured telemetry exists', async () => {
     const { handlers, notifySpy, mockEntries } = fixture;
 
